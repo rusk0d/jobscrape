@@ -9,7 +9,11 @@ import html as htmllib
 import calendar
 import os
 import unicodedata
-from dotenv import load_dotenv
+try:
+    from dotenv import load_dotenv
+except ImportError:   # on Lambda: the settings are the function's environment variables, no .env file
+    def load_dotenv(*args, **kwargs):
+        return False
 
 load_dotenv()
 
