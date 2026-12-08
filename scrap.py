@@ -8,6 +8,7 @@ import requests
 import html as htmllib
 import calendar
 import os
+import unicodedata
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -211,6 +212,30 @@ def save_jobs(jobs):
 
 
 
+# Titles never worth a model call (Aira roadmap R-11): the scoring prompt already marks senior,
+# lead, architect and pure development roles low, so they are skipped in code, never scored, stored
+# or shown. Chosen from the 633 jobs scored by 2026-12-08: these words matched 302 titles, the
+# highest score among them was 45, and every job that scored 60 or more is still scored. Words
+# that also appear in good matches (junior, medior, azure, security, manager, intern) are left out.
+# Whole words, accents and case ignored ("Vezető" counts as vezeto; "sr" doesn't match "src").
+SKIP_TITLE_WORDS = [
+    "senior", "sr", "lead", "principal", "architect", "head of", "director", "staff", "vezeto", "expert",
+    "developer", "fejleszto", "java", ".net", "c++", "backend", "frontend", "full stack", "databricks",
+    "sap", "salesforce", "sales", "business", "analyst", "consultant",
+]
+_SKIP_TITLE = re.compile("|".join(r"(?<![a-z0-9])" + re.escape(w) + r"(?![a-z0-9+#])" for w in SKIP_TITLE_WORDS))
+
+
+def fold(text):
+    """Lower case, accents off: "Vezető Fejlesztő" becomes "vezeto fejleszto"."""
+    text = unicodedata.normalize("NFKD", (text or "").lower())
+    return "".join(ch for ch in text if not unicodedata.combining(ch))
+
+
+def skip_title(title):
+    return bool(_SKIP_TITLE.search(fold(title)))
+
+
 def score_job(job, profile):
     desc = job.get("description", [])
     description = " ".join(desc)[:4000] if isinstance(desc, list) else str(desc)[:4000]
@@ -322,13 +347,16 @@ def score_for_user(user, jobs):
     exclude = [w.lower() for w in user.get("exclude", [])]
     threshold = int(user.get("alert", 75))
     alerts = []
+    skipped = 0
 
     for job in jobs:
         title = job.get("title", "").lower()
 
         if exclude and any(w in title for w in exclude):
             continue
-
+        if skip_title(title):
+            skipped += 1
+            continue
 
         match = score_job(job, user.get("profile", ""))
 
@@ -344,6 +372,7 @@ def score_for_user(user, jobs):
         if match.get("score", 0) >= threshold:
             alerts.append({**job, **match})
 
+    print(f"{user['user_id'][:8]}: skipped {skipped} of {len(jobs)} by title (SKIP_TITLE_WORDS)")
     return alerts
 
 
