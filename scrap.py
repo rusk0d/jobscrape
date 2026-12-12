@@ -1,34 +1,46 @@
-import json
-import feedparser
-import re
-import boto3
-from datetime import datetime, timezone
-import time
-import requests
-import html as htmllib
 import calendar
+import html as htmllib
+import json
 import os
-import unicodedata
+import re
+import time
 import traceback
+import unicodedata
+from datetime import datetime, timezone
+
+import boto3
+import feedparser
+import requests
 from botocore.exceptions import ClientError
+
 try:
     from dotenv import load_dotenv
 except ImportError:   # on Lambda: the settings are the function's environment variables, no .env file
-    def load_dotenv(*args, **kwargs):
+    def load_dotenv(*args, **kwargs):  # type: ignore[misc]
         return False
 
 load_dotenv()
 
 
-INCLUDE = ["cloud", "aws", "sysadmin", "system administrator", "devops", "terraform", "rendszergazda", "rendszeruzemelte", "alkalmazas tamogat", "it administrator", "it support"]
-EXCLUDE = ["Sales & Guest Relations Representative","Breakfast","german", "német", "deutsch", "francia", "french", "pénztáros", "recepciós"]
+INCLUDE = [
+    "cloud", "aws", "sysadmin", "system administrator", "devops", "terraform", "rendszergazda",
+    "rendszeruzemelte", "alkalmazas tamogat", "it administrator", "it support",
+]
+EXCLUDE = [
+    "Sales & Guest Relations Representative", "Breakfast", "german", "német", "deutsch", "francia", "french",
+    "pénztáros", "recepciós",
+]
 
 def get_users():
     region = os.environ.get("AWS_REGION", "eu-central-1")
     table_name = os.environ.get("USERS_TABLE", "users")
     table = boto3.resource("dynamodb", region_name=region).Table(table_name)
     resp = table.scan()
-    return resp["Items"]
+    users = resp["Items"]
+    while "LastEvaluatedKey" in resp:  # a scan returns at most 1 MB per page
+        resp = table.scan(ExclusiveStartKey=resp["LastEvaluatedKey"])
+        users.extend(resp["Items"])
+    return users
 
 
 def all_searches(users):
@@ -601,7 +613,7 @@ def send_alerts(alerts, email):
         lines.append(f"  {job.get('link')}")
         lines.append("")
     body = "\n".join(lines)
-    response = client.send_email(
+    client.send_email(
         Destination={
             'ToAddresses': [email],
         },
@@ -702,7 +714,8 @@ def run(context=None):
     processed = 0
     for i, job in enumerate(todo, 1):
         if context is not None and context.get_remaining_time_in_millis() < reserve:
-            print(f"stopping early to stay inside the Lambda timeout: {len(todo) - processed} job(s) left for the next run")
+            left = len(todo) - processed
+            print(f"stopping early to stay inside the Lambda timeout: {left} job(s) left for the next run")
             break
         processed += 1
         print(f"{i}/{len(todo)} {job.get('title', '')[:40]}")

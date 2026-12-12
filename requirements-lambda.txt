@@ -1,0 +1,9 @@
+# What the Lambda zip contains besides scrap.py (boto3 comes with the Lambda runtime).
+# Keep the versions in step with requirements.txt.
+feedparser==6.0.14
+feedparser-sgmllib==2.1.0
+requests==2.34.2
+certifi==2026.10.19
+charset-normalizer==3.5.2
+idna==3.20
+urllib3==2.8.0
