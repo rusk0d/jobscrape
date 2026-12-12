@@ -108,7 +108,7 @@ python add_job.py
 - `JOBS_TABLE`: DynamoDB table for job postings
 - `USER_JOBS_TABLE`: DynamoDB table for user-job associations
 - `USERS_TABLE`: DynamoDB table for user profiles
-- `COMPANY_NAME`: SmartRecruiters company slug
+- `COMPANY_NAME`: SmartRecruiters company slug (optional: the source is skipped when unset)
 - `SES_SOURCE_EMAIL`: Email address for sending alerts
 - `COGNITO_*`: Cognito configuration for web auth
 - `FLASK_SECRET_KEY`: Flask session secret

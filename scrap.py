@@ -68,107 +68,204 @@ def html_to_lines(raw):
     text = re.sub(r'[ \t]+', ' ', text)
     return [line.strip() for line in text.split('\n') if line.strip()]
 
-def fetch_profession(searches):
+# Every source is parsed by a pure function (testable without network) and fetched by a thin
+# wrapper. A source that fails, or a malformed entry, is logged and skipped: it used to abort the
+# whole run before anything was saved (audit F-02).
 
+def excluded(title):
+    """EXCLUDE words in the title, case and accents ignored (F-15: entries with capitals never matched)."""
+    folded = fold(title)
+    return any(fold(word) in folded for word in EXCLUDE)
+
+
+def get_feed(url):
+    """The feed's entries, fetched with a timeout (feedparser's own fetch has none, F-14). Raises on
+    an HTTP error, so an outage is logged instead of looking like an empty feed."""
+    resp = requests.get(url, timeout=15, headers={"User-Agent": "Mozilla/5.0"})
+    resp.raise_for_status()
+    feed = feedparser.parse(resp.content)
+    if feed.bozo and not feed.entries:
+        print("FEED UNREADABLE:", url, feed.get("bozo_exception"))
+    return feed.entries
+
+
+def _entries(source, entries, parse):
     jobs = []
-    seen = set()
-
-    for url in searches:
-        feed = feedparser.parse(url)
-        for entry in feed.entries:
-            title_lower = entry.title.lower()
-            if any(word in title_lower for word in EXCLUDE):
-                continue
-
-            if entry.id not in seen:
-                seen.add(entry.id)
-
-                jobs.append({"id": entry.id,"title": entry.title,"link": entry.link.strip(),"published": entry.published, "description": [], "location": "Budapest", "salary": "", "source":"Profession","employer": "", "posted_at": entry_date(entry) })
+    for entry in entries:
+        try:
+            job = parse(entry)
+        except Exception as e:
+            print(f"ENTRY SKIPPED ({source}):", repr(e))
+            continue
+        if job:
+            jobs.append(job)
     return jobs
-    
-    
-def fetch_randstad():
+
+
+def parse_profession_entry(entry):
+    title = entry.get("title", "")
+    if not title or not entry.get("id") or excluded(title):
+        return None
+    return {"id": entry["id"], "title": title, "link": entry.get("link", entry["id"]).strip(),
+            "published": entry.get("published", ""), "description": [], "location": "Budapest",
+            "salary": "", "source": "Profession", "employer": "", "posted_at": entry_date(entry)}
+
+
+def fetch_profession(searches):
+    jobs = {}
+    for url in searches:
+        try:
+            entries = get_feed(url)
+        except Exception as e:
+            print("SOURCE FAILED (Profession):", url, repr(e))
+            continue
+        for job in _entries("Profession", entries, parse_profession_entry):
+            jobs.setdefault(job["id"], job)
+    return list(jobs.values())
+
+
+def parse_randstad_sitemap(xml):
     jobs = []
-    xml = requests.get(
-        "https://www.randstad.hu/sitemaps/jobs/hu/sitemap-jobdetails.xml",
-        timeout=15,
-        headers={"User-Agent": "Mozilla/5.0"},
-    ).text
-    urls = re.findall(r"<loc>(.*?)</loc>", xml)
-    for url in urls:
+    for url in re.findall(r"<loc>(.*?)</loc>", xml):
         slug = url.rstrip("/").split("/")[-1]
         parts = slug.split("_")
-
         name = slug.replace("-", " ")
         if not any(word in name.lower() for word in INCLUDE):
             continue
         title = parts[0].replace("-", " ").title()
+        if excluded(title):
+            continue
         location = parts[1].title() if len(parts) > 1 else ""
         if location.lower() not in ("budapest", "remote", "tavmunka"):
             continue
-        jobs.append({
-            "id": url,
-            "link": url,
-            "title": title,
-            "location": location,
-            "source": "Randstad",
-            "description": [],
-            "salary": "",
-            "employer": "",
-            "posted_at": "",
-            "published": "",
-        })
+        jobs.append({"id": url, "link": url, "title": title, "location": location, "source": "Randstad",
+                     "description": [], "salary": "", "employer": "", "posted_at": "", "published": ""})
     return jobs
+
+
+def fetch_randstad():
+    resp = requests.get("https://www.randstad.hu/sitemaps/jobs/hu/sitemap-jobdetails.xml",
+                        timeout=15, headers={"User-Agent": "Mozilla/5.0"})
+    resp.raise_for_status()
+    return parse_randstad_sitemap(resp.text)
+
+
+def parse_nofluff_entry(entry):
+    summary = entry.get("summary", "")
+    title = entry.get("title", "")
+    if not title or not entry.get("id") or excluded(title):
+        return None
+    desc_lower = summary.lower()
+    if "hungary" not in desc_lower and "budapest" not in desc_lower:
+        return None
+    loc = re.search(r"Location:</b>\s*([^<]+)", summary)
+    sal = re.search(r"Salary:</b>\s*([^<]+)", summary)
+    return {"id": entry["id"], "title": title, "link": entry.get("link", entry["id"]),
+            "published": entry.get("published", ""),
+            "location": loc.group(1).strip() if loc else "", "salary": sal.group(1).strip() if sal else "",
+            "description": [], "source": "No Fluff Jobs", "employer": "", "posted_at": entry_date(entry)}
+
 
 def fetch_nofluffjobs():
-    jobs = []
-    
-    feed = feedparser.parse("https://nofluffjobs.com/rss")
-    for entry in feed.entries:
+    return _entries("No Fluff Jobs", get_feed("https://nofluffjobs.com/rss"), parse_nofluff_entry)
 
-            
-        loc = re.search(r"Location:</b>\s*([^<]+)", entry.summary)
-        sal = re.search(r"Salary:</b>\s*([^<]+)", entry.summary)
-        location = loc.group(1).strip() if loc else ""
-        salary = sal.group(1).strip() if sal else ""            
-        desc_lower = entry.summary.lower()
-        if ("hungary" in desc_lower or "budapest" in desc_lower):
-            
-            jobs.append({"id": entry.id,"title": entry.title,"link": entry.link,"published": entry.published, "location": location, "salary": salary, "description": [], "source": "No Fluff Jobs", "employer": "", "posted_at": entry_date(entry)})
-    return jobs
+
+def parse_sr_posting(p, company):
+    location = p.get("location") or {}
+    city = location.get("city") or ""
+    name = p.get("name") or ""
+    if not p.get("id") or not name:
+        return None
+    if "budapest" not in city.lower() and not location.get("remote"):
+        return None
+    if not any(word in name.lower() for word in INCLUDE) or excluded(name):
+        return None
+    url = f"https://jobs.smartrecruiters.com/{company}/{p['id']}"
+    return {"id": url, "link": url, "title": name, "location": city, "source": "SmartRecruiters",
+            "description": [], "salary": "", "employer": (p.get("company") or {}).get("name") or "",
+            "posted_at": p.get("releasedDate") or "", "published": "",
+            "experience": (p.get("experienceLevel") or {}).get("label") or ""}
+
+
+SR_PAGE = 100
+
 
 def fetch_smartrecruiters(company):
+    """All postings of the company, page by page (F-13: only the first 100 were read)."""
+    if not company:
+        print("SmartRecruiters skipped: COMPANY_NAME is not set")
+        return []
+    postings, offset = [], 0
+    while offset < 20 * SR_PAGE:
+        resp = requests.get(f"https://api.smartrecruiters.com/v1/companies/{company}/postings",
+                            params={"limit": SR_PAGE, "offset": offset}, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
+        page = data.get("content") or []
+        postings.extend(page)
+        offset += SR_PAGE
+        if not page or offset >= int(data.get("totalFound") or 0):
+            break
+    if not postings:
+        print(f"SmartRecruiters: 0 postings for company {company!r}")
+    return _entries("SmartRecruiters", postings, lambda p: parse_sr_posting(p, company))
+
+
+def fetch_all(users):
+    sources = [
+        ("No Fluff Jobs", fetch_nofluffjobs, ()),
+        ("Profession", fetch_profession, (all_searches(users),)),
+        ("Randstad", fetch_randstad, ()),
+        ("SmartRecruiters", fetch_smartrecruiters, (os.environ.get("COMPANY_NAME", ""),)),
+    ]
     jobs = []
-    r = requests.get(
-        f"https://api.smartrecruiters.com/v1/companies/{company}/postings",
-        params={"limit": 100},
-        timeout=15,
-    ).json()
-    for p in r.get("content", []):
-        city = p['location']['city'].lower()
-        if "budapest" not in city and not p['location'].get('remote'):
+    for name, fetch, args in sources:
+        try:
+            got = fetch(*args)
+        except Exception as e:
+            print(f"SOURCE FAILED ({name}):", repr(e))
             continue
-        if not any(word in p['name'].lower() for word in INCLUDE):
-            continue
-        if any(word in p['name'].lower() for word in EXCLUDE):
-            continue
-        url = f"https://jobs.smartrecruiters.com/{company}/{p['id']}"
-        jobs.append({
-            "id": url,
-            "link": url,
-            "title": p['name'],
-            "location": p['location']['city'],
-            "source": "SmartRecruiters",
-            "description": [],
-            "salary": "",
-            "employer": p["company"]["name"],
-            "posted_at": p['releasedDate'],
-            "published": "",
-            "experience": p.get("experienceLevel", {}).get("label", "")
-        })
+        print(f"{name}: {len(got)} jobs")
+        jobs.extend(got)
     return jobs
 
 
+def _text(value):
+    """A JSON-LD value as plain text: strings kept, lists joined, anything else dropped."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return ", ".join(v for v in value if isinstance(v, str))
+    return ""
+
+
+def parse_jsonld(html):
+    """Description, employer and skills from the page's JobPosting JSON-LD, or {} if there is none.
+    Tolerates any JSON shape (F-04: a string hiringOrganization or @graph entry used to crash enrich)."""
+    for m in re.finditer(r'<script[^>]*application/ld\+json[^>]*>(.*?)</script>', html, re.S):
+        try:
+            data = json.loads(m.group(1))
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data, dict):
+            nodes = data.get("@graph", [data])
+        else:
+            nodes = data
+        if not isinstance(nodes, list):
+            continue
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            kind = node.get("@type")
+            if kind != "JobPosting" and not (isinstance(kind, list) and "JobPosting" in kind):
+                continue
+            org = node.get("hiringOrganization")
+            return {
+                "description": html_to_lines(_text(node.get("description"))),
+                "employer": _text(org.get("name")) if isinstance(org, dict) else _text(org),
+                "skills": _text(node.get("skills")),
+            }
+    return {}
 
 
 def fetch_jsonld_details(url):
@@ -183,21 +280,7 @@ def fetch_jsonld_details(url):
     if resp.status_code == 429 or resp.status_code >= 500:
         print("FETCH FAILED:", url, "HTTP", resp.status_code)
         return None
-    html = resp.text
-    for m in re.finditer(r'<script[^>]*application/ld\+json[^>]*>(.*?)</script>', html, re.S):
-        try:
-            data = json.loads(m.group(1))
-        except json.JSONDecodeError:
-            continue
-        nodes = data.get("@graph", [data]) if isinstance(data, dict) else data
-        for node in nodes:
-            if node.get("@type") == "JobPosting":
-                return {
-                    "description": html_to_lines(node.get("description", "")),
-                    "employer": node.get("hiringOrganization", {}).get("name", ""),
-                    "skills": node.get("skills", ""),
-                }
-    return {}
+    return parse_jsonld(resp.text)
 
 
 # Pipeline state on a jobs item (audit F-01). A job used to count as handled as soon as it was
@@ -367,14 +450,21 @@ def fetch_sr_details(company, job_id):
     except (requests.RequestException, ValueError) as e:
         print("SR FETCH FAILED:", e)
         return None
+    return parse_sr_details(r)
+
+
+def parse_sr_details(r):
+    if not isinstance(r, dict):
+        return {}
     lines = []
-    for key, sec in r.get("jobAd", {}).get("sections", {}).items():
-        text = sec.get("text", "")
-        if text:
+    sections = (r.get("jobAd") or {}).get("sections") or {}
+    for sec in sections.values() if isinstance(sections, dict) else []:
+        text = sec.get("text") if isinstance(sec, dict) else None
+        if isinstance(text, str) and text:
             lines.extend(html_to_lines(text))
     return {
         "description": lines,
-        "experience": r.get("experienceLevel", {}).get("label", ""),
+        "experience": _text((r.get("experienceLevel") or {}).get("label")),
     }
 
 
@@ -392,9 +482,9 @@ def enrich_job(job, final_attempt):
     """
     if job.get("description"):
         return job  # enriched in an earlier run
-    company_name = os.environ.get("COMPANY_NAME", "DeutscheTelekomITSolutions")
     if job.get("source") == "SmartRecruiters":
-        details = fetch_sr_details(company_name, job["id"].split("/")[-1])
+        company, posting_id = job["id"].rstrip("/").split("/")[-2:]  # jobs.smartrecruiters.com/<company>/<id>
+        details = fetch_sr_details(company, posting_id)
     else:
         details = fetch_jsonld_details(job["link"])
     if details is None:
@@ -550,9 +640,8 @@ def valid_users(users):
 
 
 def run(context=None):
-    company_name = os.environ.get("COMPANY_NAME", "DeutscheTelekomITSolutions")
     users = valid_users(get_users())
-    jobs = fetch_nofluffjobs() + fetch_profession(all_searches(users)) + fetch_randstad() + fetch_smartrecruiters(company_name)
+    jobs = fetch_all(users)
     new_jobs, retry_jobs = save_jobs(jobs)
     print(f"found {len(jobs)}, new {len(new_jobs)}, retry {len(retry_jobs)}")
 
