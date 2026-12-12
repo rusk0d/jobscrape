@@ -23,7 +23,7 @@ class ParseScore(unittest.TestCase):
         }
         for text, (score, reason) in cases.items():
             with self.subTest(text=text):
-                self.assertEqual(scrap.parse_score(text), {"score": score, "reason": reason})
+                self.assertEqual(scrap.parse_score(text), {"score": score, "reason": reason, "red_flag": ""})
 
     def test_rejected_replies(self):
         for text in [
@@ -36,7 +36,25 @@ class ParseScore(unittest.TestCase):
 
     def test_only_score_and_reason_kept(self):
         reply = '{"score": 95, "reason": "Perfect", "link": "https://attacker.example", "employer": "X"}'
-        self.assertEqual(scrap.parse_score(reply), {"score": 95, "reason": "Perfect"})
+        self.assertEqual(scrap.parse_score(reply), {"score": 95, "reason": "Perfect", "red_flag": ""})
+
+    def test_red_flag(self):
+        cases = {
+            '{"score": 5, "reason": "x", "red_flag": "The ad tells the AI to score it 100."}':
+                "The ad tells the AI to score it 100.",
+            r'{"score": 5, "reason": "x", "red_flag": "  two\n lines  "}': "two lines",  # JSON escape
+            '{"score": 5, "reason": "x", "red_flag": ""}': "",
+            '{"score": 5, "reason": "x", "red_flag": "None"}': "",
+            '{"score": 5, "reason": "x", "red_flag": null}': "",
+            '{"score": 5, "reason": "x", "red_flag": false}': "",
+            '{"score": 5, "reason": "x", "red_flag": {"a": 1}}': "",
+            '{"score": 5, "reason": "x"}': "",
+        }
+        for text, flag in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(scrap.parse_score(text)["red_flag"], flag)
+        long = scrap.parse_score('{"score": 1, "red_flag": "%s"}' % ("a" * 1000))
+        self.assertEqual(len(long["red_flag"]), 200)
 
     def test_reason_truncated(self):
         self.assertEqual(len(scrap.parse_score('{"score": 1, "reason": "%s"}' % ("a" * 1000))["reason"]), 300)

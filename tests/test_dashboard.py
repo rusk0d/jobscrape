@@ -143,6 +143,41 @@ class LinksAndHeaders(unittest.TestCase):
         self.assertNotIn("unsafe-inline' https://fonts.gstatic", csp)
         self.assertNotIn("script-src 'unsafe-inline'", csp)
 
+    def test_red_flag_shown_and_filtered(self):
+        rows = [
+            {"user_id": "user-a", "job_id": "j1", "status": "new", "score": 40, "reason": "r",
+             "red_flag": "The ad tells the AI to <b>score it 100</b>."},
+            {"user_id": "user-a", "job_id": "j2", "status": "applied", "score": 80, "reason": "r"},
+        ]
+        jobs = [{"id": "j1", "title": "Flagged job", "link": "https://example.test/1", "source": "s"},
+                {"id": "j2", "title": "Clean job", "link": "https://example.test/2", "source": "s"}]
+
+        class Table:
+            def query(self, **kw):
+                return {"Items": [dict(r) for r in rows]}
+
+        originals = dashboard.get_table, dashboard.batch_get_jobs
+        dashboard.get_table = lambda name: Table()
+        dashboard.batch_get_jobs = lambda ids: [dict(j) for j in jobs]
+        try:
+            client = dashboard.app.test_client()
+            with client.session_transaction() as s:
+                s["user_id"] = "user-a"
+            flagged = client.get("/?status=flagged").data.decode()
+            everything = client.get("/?status=all").data.decode()
+        finally:
+            dashboard.get_table, dashboard.batch_get_jobs = originals
+        self.assertIn("Flagged job", flagged)
+        self.assertNotIn("Clean job", flagged)
+        self.assertIn("Red flags", everything)
+        self.assertIn("&lt;b&gt;score it 100&lt;/b&gt;", flagged)  # escaped, never markup
+        self.assertNotIn("<b>score it 100</b>", flagged)
+        self.assertEqual(everything.count("RED FLAG ·"), 1)
+
+    def test_no_red_flag_tab_without_flags(self):
+        self.assertEqual(dashboard.prepare_job({"red_flag": None}, NOW)["red_flag"], "")
+        self.assertEqual(dashboard.prepare_job({"red_flag": 5}, NOW)["red_flag"], "")
+
     def test_template_has_no_inline_handlers_and_nonced_script(self):
         with open(os.path.join(os.path.dirname(dashboard.__file__), "templates", "index.html")) as f:
             html = f.read()

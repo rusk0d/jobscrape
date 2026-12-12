@@ -229,6 +229,8 @@ def prepare_job(job, now):
     last = parse_ts(job.get("last_seen"))
     job["stale"] = last is not None and (now - last).days > 7
     job["first_seen"] = job.get("first_seen") if isinstance(job.get("first_seen"), str) else ""
+    # set by the scorer when the ad contains text aimed at the AI (prompt injection)
+    job["red_flag"] = job.get("red_flag") if isinstance(job.get("red_flag"), str) else ""
     return job
 
 
@@ -290,9 +292,13 @@ def index():
     for job in jobs:
         counts[job["status"]] = counts.get(job["status"], 0) + 1
     counts["all"] = len(jobs)
+    counts["flagged"] = sum(1 for j in jobs if j["red_flag"])
 
     active = request.args.get("status", "new")
-    if active != "all":
+    if active == "flagged":
+        # every job whose ad tried to instruct the scorer, whatever its status
+        jobs = [j for j in jobs if j["red_flag"]]
+    elif active != "all":
         jobs = [j for j in jobs if j["status"] == active]
 
     jobs.sort(key=lambda j: (j["score"], j["first_seen"]), reverse=True)

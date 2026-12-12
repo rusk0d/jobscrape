@@ -21,6 +21,8 @@
     --accent-bg: #FBF0EB;
     --sel-bg:    #FDF3EC;
     --applied:   #1F8A5C;
+    --flag:      #7B2FA0;
+    --flag-bg:   #F4ECF8;
   }
 
   * { box-sizing: border-box; }
@@ -359,6 +361,19 @@
   }
   .reasontext { font-size: 13px; line-height: 1.6; color: var(--ink); }
 
+  /* red flag: the ad contains text aimed at the AI scorer */
+  .meta .flag {
+    color: var(--flag);
+    font-weight: 600;
+  }
+  .flagbox {
+    padding: 13px 15px;
+    background: var(--flag-bg);
+    border-bottom: 1px solid #E3D3EC;
+  }
+  .flagbox .reasonlabel { color: var(--flag); }
+  .filter.flagged, .filter.flagged .n { color: var(--flag); }
+
   .full {
     padding: 13px 15px;
     font-size: 13px;
@@ -429,6 +444,9 @@
       {% for s in statuses %}
       <a class="filter" href="/?status={{ s }}" {% if active == s %}aria-current="page"{% endif %}>{{ s|capitalize }}<span class="n mono">{{ counts[s] }}</span></a>
       {% endfor %}
+      {% if counts['flagged'] %}
+      <a class="filter flagged" href="/?status=flagged" {% if active == 'flagged' %}aria-current="page"{% endif %}>&#9873; Red flags<span class="n mono">{{ counts['flagged'] }}</span></a>
+      {% endif %}
     </nav>
 
     <div class="toolbar">
@@ -467,7 +485,7 @@
         <span class="box"></span>
       </label>
 
-      <button type="button" class="score s-{{ job.band }}{% if job.status == 'applied' %} s-applied{% endif %}{% if job.reason or job.lines %} clickable{% endif %}"{% if job.reason or job.lines %} data-target="why-{{ job.id }}" aria-expanded="false"{% endif %}>
+      <button type="button" class="score s-{{ job.band }}{% if job.status == 'applied' %} s-applied{% endif %}{% if job.reason or job.lines or job.red_flag %} clickable{% endif %}"{% if job.reason or job.lines or job.red_flag %} data-target="why-{{ job.id }}" aria-expanded="false"{% endif %}>
         <span class="val mono">{{ job.score }}</span>
         <span class="bar"><i style="width: {{ job.score }}%"></i></span>
       </button>
@@ -491,12 +509,19 @@
           {% if job.age %}<span class="age">{{ job.age }}</span>{% endif %}
           {% if job.salary %}<span class="pay">{{ job.salary }}</span>{% endif %}
           <span class="from">{{ job.source }}</span>
+          {% if job.red_flag %}<span class="flag" title="{{ job.red_flag }}">&#9873; Red flag</span>{% endif %}
         </div>
 
-        {% if job.reason or job.lines %}
+        {% if job.reason or job.lines or job.red_flag %}
         <details class="why" id="why-{{ job.id }}">
           <summary><span class="whytoggle">Why {{ job.score }}?{% if job.lines %} · read description{% endif %}</span></summary>
           <div class="whybody">
+            {% if job.red_flag %}
+            <div class="flagbox">
+              <div class="reasonlabel">&#9873; RED FLAG · TEXT IN THE AD AIMED AT THE AI SCORER</div>
+              <div class="reasontext">{{ job.red_flag }}</div>
+            </div>
+            {% endif %}
             {% if job.reason %}
             <div class="reasonbox">
               <div class="reasonlabel">WHY {{ job.score }}</div>
