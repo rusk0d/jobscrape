@@ -248,9 +248,13 @@ One-time setup in AWS:
 1. IAM → Identity providers: add `token.actions.githubusercontent.com` (OpenID Connect, audience
    `sts.amazonaws.com`).
 2. IAM → Roles: a role trusted by that provider, limited to this repository's `production`
-   environment (`sub` = `repo:<owner>/jobscrape:environment:production`), allowed only
+   environment, allowed only
    `lambda:UpdateFunctionCode`, `lambda:GetFunction` (used by the "wait until updated" step) and
-   `lambda:GetFunctionConfiguration` on the jobscrape function.
+   `lambda:GetFunctionConfiguration` on the jobscrape function. GitHub sends an immutable subject
+   with the owner and repository IDs, so the trust condition is `sub` =
+   `repo:<owner>@<owner id>/jobscrape@<repo id>:environment:production`. The exact prefix is shown by
+   `gh api repos/<owner>/jobscrape/actions/oidc/customization/sub`; the older
+   `repo:<owner>/jobscrape:...` form is refused.
 3. GitHub → Settings → Environments: a `production` environment whose deployment branches are
    limited to `main`, so no other branch can use the role.
 4. GitHub → Settings → Secrets and variables → Actions → Secrets: `AWS_DEPLOY_ROLE_ARN` = the
