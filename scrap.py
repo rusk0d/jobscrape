@@ -28,7 +28,11 @@ def get_users():
     table_name = os.environ.get("USERS_TABLE", "users")
     table = boto3.resource("dynamodb", region_name=region).Table(table_name)
     resp = table.scan()
-    return resp["Items"]
+    users = resp["Items"]
+    while "LastEvaluatedKey" in resp:  # a scan returns at most 1 MB per page
+        resp = table.scan(ExclusiveStartKey=resp["LastEvaluatedKey"])
+        users.extend(resp["Items"])
+    return users
 
 
 def all_searches(users):
