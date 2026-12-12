@@ -4,6 +4,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 from decimal import Decimal, InvalidOperation
+from authlib.integrations.base_client import OAuthError
 from authlib.integrations.flask_client import OAuth
 import boto3
 from boto3.dynamodb.conditions import Key
@@ -135,21 +136,32 @@ def back_url():
 def callback():
     if "user_id" in session:
         return redirect(url_for("index"))
+    # A failed login shows a page instead of redirecting to /login: Cognito remembers the user and
+    # sends them straight back here, so a redirect loops until the browser gives up
+    # ("too many redirects"), and the cause never reached the log.
     try:
         token = oauth.cognito.authorize_access_token()
-    except Exception:
-        return redirect(url_for("login"))
+    except OAuthError as e:
+        # state mismatch or a used or expired code, e.g. after the back button: starting over helps
+        print(f"LOGIN FAILED: {type(e).__name__}: {e}")
+        return login_failed(400)
+    except Exception as e:
+        # the token request to Cognito failed (network, DNS, Cognito down)
+        print(f"LOGIN FAILED: token request: {type(e).__name__}: {e}")
+        return login_failed(502)
     user = token.get("userinfo") or {}
     if not user.get("sub"):
         # F-18: a token without userinfo or sub used to raise and return 500.
         print("LOGIN FAILED: token without userinfo.sub")
-        return redirect(url_for("login"))
+        return login_failed(502)
     session.clear()
     session["user_id"] = user["sub"]
     session["email"] = user.get("email", "")
     return redirect(url_for("index"))
 
 
+def login_failed(status):
+    return render_template("login_failed.html"), status
 
 
 

@@ -5,6 +5,8 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
+from authlib.integrations.base_client import MismatchingStateError
+
 # Dummy settings, set before app.py runs load_dotenv() (which never overrides what is already set).
 for name, value in {
     "FLASK_SECRET_KEY": "test-secret", "COGNITO_CLIENT_ID": "test-client", "COGNITO_CLIENT_SECRET": "x",
@@ -50,16 +52,41 @@ class PrepareJob(unittest.TestCase):
 
 
 class Callback(unittest.TestCase):
-    def test_callback_without_sub_goes_to_login(self):
+    """A failed login must show a page, never redirect: Cognito sends a remembered user straight
+    back to /callback, so a redirect to /login loops ("too many redirects")."""
+
+    def callback_with(self, fake):
         original = dashboard.oauth.cognito.authorize_access_token
+        dashboard.oauth.cognito.authorize_access_token = fake
         try:
-            for token in [{}, {"userinfo": None}, {"userinfo": {"email": "a@example.test"}}]:
-                dashboard.oauth.cognito.authorize_access_token = lambda token=token: token
-                r = dashboard.app.test_client().get("/callback")
-                self.assertEqual(r.status_code, 302)
-                self.assertTrue(r.headers["Location"].endswith("/login"))
+            return dashboard.app.test_client().get("/callback")
         finally:
             dashboard.oauth.cognito.authorize_access_token = original
+
+    def assert_failure_page(self, r, status):
+        self.assertEqual(r.status_code, status)
+        self.assertNotIn("Location", r.headers)
+        self.assertIn(b"Login failed", r.data)
+        self.assertIn(b'href="/login"', r.data)
+
+    def test_token_without_sub_shows_page(self):
+        for token in [{}, {"userinfo": None}, {"userinfo": {"email": "a@example.test"}}]:
+            self.assert_failure_page(self.callback_with(lambda token=token: token), 502)
+
+    def test_token_request_failure_shows_page(self):
+        def unreachable():
+            raise ConnectionError("Failed to resolve the login host")
+        self.assert_failure_page(self.callback_with(unreachable), 502)
+
+    def test_oauth_error_shows_page(self):
+        def stale():
+            raise MismatchingStateError()
+        self.assert_failure_page(self.callback_with(stale), 400)
+
+    def test_good_token_logs_in(self):
+        r = self.callback_with(lambda: {"userinfo": {"sub": "user-a", "email": "a@example.test"}})
+        self.assertEqual(r.status_code, 302)
+        self.assertTrue(r.headers["Location"].endswith("/"))
 
 
 class Requests(unittest.TestCase):
