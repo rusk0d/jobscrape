@@ -239,18 +239,23 @@ Settings are in `pyproject.toml`. `pre-commit install` adds ruff as a local git 
 
 `.github/workflows/deploy-lambda.yml` builds the Lambda zip (`scrap.py` plus
 `requirements-lambda.txt`), runs the unit tests and uploads it after every merge to `main` that
-changes `scrap.py`, or by hand from the Actions tab. It does nothing until the repository variable
-`AWS_DEPLOY_ROLE_ARN` is set. GitHub signs in through OIDC, so no AWS keys are stored in GitHub.
+changes `scrap.py`, or by hand from the Actions tab. It does nothing until the repository secret
+`AWS_DEPLOY_ROLE_ARN` is set. GitHub signs in through OIDC, so no AWS keys are stored in GitHub. The
+role ARN is a secret rather than a variable because it contains the AWS account ID and the Actions
+logs of a public repo are public; the account ID is also masked in the logs.
 
 One-time setup in AWS:
 1. IAM → Identity providers: add `token.actions.githubusercontent.com` (OpenID Connect, audience
    `sts.amazonaws.com`).
 2. IAM → Roles: a role trusted by that provider, limited to this repository's `production`
    environment (`sub` = `repo:<owner>/jobscrape:environment:production`), allowed only
-   `lambda:UpdateFunctionCode` and `lambda:GetFunctionConfiguration` on the jobscrape function.
-3. GitHub → Settings → Secrets and variables → Actions → Variables: `AWS_DEPLOY_ROLE_ARN` = the
-   role's ARN. Optional: `AWS_REGION` (default `eu-central-1`), `LAMBDA_FUNCTION_NAME` (default
-   `jobscrape`).
+   `lambda:UpdateFunctionCode`, `lambda:GetFunction` (used by the "wait until updated" step) and
+   `lambda:GetFunctionConfiguration` on the jobscrape function.
+3. GitHub → Settings → Environments: a `production` environment whose deployment branches are
+   limited to `main`, so no other branch can use the role.
+4. GitHub → Settings → Secrets and variables → Actions → Secrets: `AWS_DEPLOY_ROLE_ARN` = the
+   role's ARN. Optional variables: `AWS_REGION` (default `eu-central-1`), `LAMBDA_FUNCTION_NAME`
+   (default `jobscrape`).
 
 The dashboard is still deployed by hand: that needs sudo on its host.
 
