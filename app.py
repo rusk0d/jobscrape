@@ -14,12 +14,18 @@ load_dotenv()
 
 app = Flask(__name__)
 app.secret_key = os.environ["FLASK_SECRET_KEY"]
+# The dashboard's own address, e.g. https://jobs.example.com: used for the OAuth callback and the
+# logout redirect. Kept out of the code because the repo is public (audit F-12).
+PUBLIC_BASE_URL = os.environ["PUBLIC_BASE_URL"].rstrip("/")
+# A pool id starts with its region ("eu-central-1_AbC123").
+COGNITO_POOL_ID = os.environ["COGNITO_POOL_ID"]
+COGNITO_REGION = os.environ.get("COGNITO_REGION") or COGNITO_POOL_ID.split("_")[0]
 oauth = OAuth(app)
 oauth.register(
     name="cognito",
     client_id=os.environ["COGNITO_CLIENT_ID"],
     client_secret=os.environ["COGNITO_CLIENT_SECRET"],
-    server_metadata_url=f"https://cognito-idp.eu-central-1.amazonaws.com/{os.environ['COGNITO_POOL_ID']}/.well-known/openid-configuration",
+    server_metadata_url=f"https://cognito-idp.{COGNITO_REGION}.amazonaws.com/{COGNITO_POOL_ID}/.well-known/openid-configuration",
     client_kwargs={"scope": "openid email profile"},
 )
 
@@ -29,7 +35,7 @@ def logout():
     domain = os.environ["COGNITO_DOMAIN"]
     client_id = os.environ["COGNITO_CLIENT_ID"]
     return redirect(
-        f"{domain}/logout?client_id={client_id}&logout_uri=https://jobs.ruskodavid.hu/logout"
+        f"{domain}/logout?client_id={client_id}&logout_uri={PUBLIC_BASE_URL}/logout"
     )
 
 
@@ -158,7 +164,7 @@ def batch_get_jobs(job_ids):
 
 @app.route("/login")
 def login():
-    return oauth.cognito.authorize_redirect("https://jobs.ruskodavid.hu/callback")
+    return oauth.cognito.authorize_redirect(f"{PUBLIC_BASE_URL}/callback")
 
 @app.route("/")
 def index():

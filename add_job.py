@@ -12,7 +12,7 @@ import scrap  # reuse score_job and get_users
 
 # ---------------------------------------------------------------- edit me
 
-USER_EMAIL = os.environ.get("USER_EMAIL", "rusko.david@gmail.com")      # which user this is for
+USER_EMAIL = os.environ.get("USER_EMAIL", "")  # which user this is for: set it in .env
 STATUS     = "new"                     # new / interested / applied / ...
 
 JOB = {
@@ -70,7 +70,11 @@ def main():
     now = datetime.now(timezone.utc).isoformat()
     lines = [l.strip() for l in DESCRIPTION.strip().split("\n") if l.strip()]
 
-    user = next(u for u in scrap.get_users() if u.get("email") == USER_EMAIL)
+    if not USER_EMAIL:
+        raise SystemExit("Set USER_EMAIL (in your settings file) to the email of the users row this job is for")
+    user = next((u for u in scrap.get_users() if u.get("email") == USER_EMAIL), None)
+    if user is None:
+        raise SystemExit(f"No users row with email {USER_EMAIL!r}")
 
     job = {
         **JOB,

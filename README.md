@@ -112,6 +112,8 @@ python add_job.py
 - `SES_SOURCE_EMAIL`: Email address for sending alerts
 - `COGNITO_*`: Cognito configuration for web auth
 - `FLASK_SECRET_KEY`: Flask session secret
+- `PUBLIC_BASE_URL`: The dashboard's public address, e.g. `https://jobs.example.com` (OAuth callback and logout redirect)
+- `USER_EMAIL`: For `add_job.py`: the email of the users row a hand-added job is for
 
 ### User Configuration (user.py)
 - `user_id`: Unique user identifier (UUID)
