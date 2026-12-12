@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>jobscrape: login failed</title>
+<style>
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center;
+         background: #F4F1EC; color: #23201C; font: 16px/1.5 system-ui, sans-serif; }
+  main { max-width: 26rem; padding: 2rem; text-align: center; }
+  h1 { font-size: 1.25rem; margin: 0 0 .5rem; }
+  a { display: inline-block; margin-top: 1rem; padding: .6rem 1.2rem; border-radius: 6px;
+      background: #23201C; color: #F4F1EC; text-decoration: none; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Login failed</h1>
+  <p>The sign-in didn't complete. This is usually temporary.</p>
+  <a href="{{ url_for('login') }}">Try again</a>
+</main>
+</body>
+</html>
