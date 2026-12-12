@@ -59,8 +59,10 @@ About fifteen Hungarian job sources were evaluated. Four are used, chosen where 
    cd jobscrape
    ```
 
-2. **Install dependencies**
+2. **Install dependencies** (in a virtualenv: the tests need them too)
    ```bash
+   python3 -m venv venv
+   . venv/bin/activate
    pip install -r requirements.txt
    ```
 
@@ -108,10 +110,13 @@ python add_job.py
 - `JOBS_TABLE`: DynamoDB table for job postings
 - `USER_JOBS_TABLE`: DynamoDB table for user-job associations
 - `USERS_TABLE`: DynamoDB table for user profiles
-- `COMPANY_NAME`: SmartRecruiters company slug
+- `COMPANY_NAME`: SmartRecruiters company slug (optional: the source is skipped when unset)
+- `MAX_JOBS_PER_RUN`: Jobs enriched and scored per Lambda run (default 60); the rest wait for the next run
 - `SES_SOURCE_EMAIL`: Email address for sending alerts
 - `COGNITO_*`: Cognito configuration for web auth
 - `FLASK_SECRET_KEY`: Flask session secret
+- `PUBLIC_BASE_URL`: The dashboard's public address, e.g. `https://jobs.example.com` (OAuth callback and logout redirect)
+- `USER_EMAIL`: For `add_job.py`: the email of the users row a hand-added job is for
 
 ### User Configuration (user.py)
 - `user_id`: Unique user identifier (UUID)
@@ -152,6 +157,9 @@ add_job.py
 - source: Where the job came from (Profession, No Fluff Jobs, etc.)
 - description: Array of description lines
 - posted_at, first_seen, last_seen: Timestamps
+- pipeline: "saved" until every user is scored on the job, then "scored" (missing on older items = finished)
+- attempts: Lambda runs that worked on the job; it is finished after 3 either way
+- scored_for: user_ids already scored, so a retried job never alerts a user twice
 ```
 
 ### user_jobs table
@@ -184,6 +192,16 @@ add_job.py
 - [ ] Support other languages beyond Hungarian
 
 ## Development
+
+Run the tests (pure code, no AWS or network needed) inside the virtualenv:
+
+```bash
+python -m unittest discover tests
+```
+
+They cover the title filter, the model reply parser, the scoring request, the source parsers on
+malformed input and the dashboard's helpers and request checks. Anything that reads or writes
+DynamoDB is checked against real tables (see CLAUDE.md), not in these tests.
 
 This is a personal tool for job matching. The codebase is available for reference, learning, or adaptation to other job markets.
 

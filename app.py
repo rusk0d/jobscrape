@@ -1,10 +1,15 @@
 import os
-from datetime import datetime, timezone
+import secrets
+import time
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit
+from decimal import Decimal, InvalidOperation
 from authlib.integrations.flask_client import OAuth
 import boto3
 from boto3.dynamodb.conditions import Key
 from dotenv import load_dotenv
-from flask import Flask, redirect, render_template, request, url_for, session
+from botocore.exceptions import ClientError
+from flask import Flask, abort, g, redirect, render_template, request, url_for, session
 
 load_dotenv()
 
@@ -12,12 +17,25 @@ load_dotenv()
 
 app = Flask(__name__)
 app.secret_key = os.environ["FLASK_SECRET_KEY"]
+# The dashboard's own address, e.g. https://jobs.example.com: used for the OAuth callback and the
+# logout redirect. Kept out of the code because the repo is public (audit F-12).
+PUBLIC_BASE_URL = os.environ["PUBLIC_BASE_URL"].rstrip("/")
+# A pool id starts with its region ("eu-central-1_AbC123").
+PUBLIC_ORIGIN = "{0.scheme}://{0.netloc}".format(urlsplit(PUBLIC_BASE_URL))
+# F-07: the cookie was neither Secure nor SameSite, and a copied cookie stayed valid for 31 days.
+app.config.update(
+    SESSION_COOKIE_SECURE=PUBLIC_BASE_URL.startswith("https://"),
+    SESSION_COOKIE_SAMESITE="Lax",
+    PERMANENT_SESSION_LIFETIME=timedelta(days=7),
+)
+COGNITO_POOL_ID = os.environ["COGNITO_POOL_ID"]
+COGNITO_REGION = os.environ.get("COGNITO_REGION") or COGNITO_POOL_ID.split("_")[0]
 oauth = OAuth(app)
 oauth.register(
     name="cognito",
     client_id=os.environ["COGNITO_CLIENT_ID"],
     client_secret=os.environ["COGNITO_CLIENT_SECRET"],
-    server_metadata_url=f"https://cognito-idp.eu-central-1.amazonaws.com/{os.environ['COGNITO_POOL_ID']}/.well-known/openid-configuration",
+    server_metadata_url=f"https://cognito-idp.{COGNITO_REGION}.amazonaws.com/{COGNITO_POOL_ID}/.well-known/openid-configuration",
     client_kwargs={"scope": "openid email profile"},
 )
 
@@ -27,7 +45,7 @@ def logout():
     domain = os.environ["COGNITO_DOMAIN"]
     client_id = os.environ["COGNITO_CLIENT_ID"]
     return redirect(
-        f"{domain}/logout?client_id={client_id}&logout_uri=https://jobs.ruskodavid.hu/logout"
+        f"{domain}/logout?client_id={client_id}&logout_uri={PUBLIC_BASE_URL}/logout"
     )
 
 
@@ -41,7 +59,74 @@ def require_login():
     if request.endpoint in ("login", "callback", "static"):
         return
     if "user_id" not in session:
+        if from_script():
+            abort(401)  # the page's fetch() can't follow a redirect to the login page
         return redirect(url_for("login"))
+
+
+def from_script():
+    """The bulk actions' fetch() calls mark themselves, to get a status code instead of a redirect."""
+    return request.headers.get("X-Requested-With") == "fetch"
+
+
+def origin_of(url):
+    parts = urlsplit(url or "")
+    return f"{parts.scheme}://{parts.netloc}" if parts.scheme and parts.netloc else None
+
+
+@app.before_request
+def same_origin_writes():
+    """Refuse a write that doesn't come from the dashboard's own pages (F-07: any site could post
+    to /status). Browsers send Origin on every POST; Referer is the fallback."""
+    if request.method in ("GET", "HEAD", "OPTIONS"):
+        return
+    origin = request.headers.get("Origin")
+    if origin is None or origin == "null":
+        origin = origin_of(request.headers.get("Referer"))
+    if origin != PUBLIC_ORIGIN:
+        abort(403)
+
+
+@app.after_request
+def security_headers(response):
+    """CSP (F-16): scripts only with this request's nonce, so a script slipped into scraped data
+    can't run. Inline styles and Google Fonts stay allowed for the existing design."""
+    response.headers["Content-Security-Policy"] = (
+        f"default-src 'self'; script-src 'nonce-{csp_nonce()}'; "
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; "
+        "img-src 'self' data:; connect-src 'self'; form-action 'self'; "
+        "frame-ancestors 'none'; base-uri 'none'; object-src 'none'"
+    )
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+@app.context_processor
+def template_globals():
+    return {"csp_nonce": csp_nonce}
+
+
+def csp_nonce():
+    if "csp_nonce" not in g:
+        g.csp_nonce = secrets.token_urlsafe(16)
+    return g.csp_nonce
+
+
+def safe_link(link):
+    """The job's link if it is http(s), else '#': a scraped javascript: or data: URL would run on
+    click in the dashboard (F-16)."""
+    if isinstance(link, str) and urlsplit(link.strip()).scheme.lower() in ("http", "https"):
+        return link.strip()
+    return "#"
+
+
+def back_url():
+    """Where to go after a status change: the referring dashboard page, never another site (F-17)."""
+    referrer = request.referrer
+    if referrer and origin_of(referrer) == PUBLIC_ORIGIN:
+        parts = urlsplit(referrer)
+        return (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+    return url_for("index")
 
 
 
@@ -54,7 +139,12 @@ def callback():
         token = oauth.cognito.authorize_access_token()
     except Exception:
         return redirect(url_for("login"))
-    user = token.get("userinfo")
+    user = token.get("userinfo") or {}
+    if not user.get("sub"):
+        # F-18: a token without userinfo or sub used to raise and return 500.
+        print("LOGIN FAILED: token without userinfo.sub")
+        return redirect(url_for("login"))
+    session.clear()
     session["user_id"] = user["sub"]
     session["email"] = user.get("email", "")
     return redirect(url_for("index"))
@@ -76,13 +166,30 @@ def get_table(name):
     return boto3.resource("dynamodb", region_name=region).Table(os.environ[name])
 
 
+def parse_ts(value):
+    """An aware datetime from an ISO timestamp, or None. Accepts a 'Z' suffix (any Python 3.9+) and
+    takes a naive time as UTC: one odd value used to make the whole dashboard return 500 (F-09)."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        ts = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+
+
+def to_score(value):
+    """A stored score as an int 0-100; anything unreadable counts as 0."""
+    try:
+        return max(0, min(100, int(Decimal(str(value)))))
+    except (InvalidOperation, ValueError, TypeError, OverflowError):
+        return 0
+
+
 def age(iso):
     """Turn an ISO timestamp into 'today' / '3 days ago'."""
-    if not iso:
-        return ""
-    try:
-        seen = datetime.fromisoformat(iso)
-    except ValueError:
+    seen = parse_ts(iso)
+    if seen is None:
         return ""
     days = (datetime.now(timezone.utc) - seen).days
     if days <= 0:
@@ -92,9 +199,50 @@ def age(iso):
     return f"{days} days ago"
 
 
+def prepare_job(job, now):
+    """The fields the template shows, from one merged jobs + user_jobs row. Tolerates any stored
+    value: a bad row shows with defaults instead of failing the page (F-09)."""
+    job["age"] = age(job.get("posted_at") or job.get("first_seen"))
+    job["link"] = safe_link(job.get("link"))
+    if not isinstance(job.get("status"), str) or not job["status"]:
+        job["status"] = "new"
+    job["score"] = to_score(job.get("score"))
+    job["band"] = "high" if job["score"] >= 70 else "mid" if job["score"] >= 45 else "low"
+    desc = job.get("description")
+    lines = [str(l) for l in desc if l is not None] if isinstance(desc, list) else []
+    job["lines"] = [
+        {"text": l, "heading": l.rstrip().endswith(":") and len(l) < 60}
+        for l in lines
+    ]
+    last = parse_ts(job.get("last_seen"))
+    job["stale"] = last is not None and (now - last).days > 7
+    job["first_seen"] = job.get("first_seen") if isinstance(job.get("first_seen"), str) else ""
+    return job
+
+
+def batch_get_jobs(job_ids):
+    """Jobs items for the ids, 100 keys per request, retrying UnprocessedKeys: DynamoDB returns them
+    when throttled or near the 16 MB response limit, and they used to vanish from the page (F-10)."""
+    table_name = os.environ["JOBS_TABLE"]
+    db = boto3.resource("dynamodb", region_name=os.environ.get("AWS_REGION", "eu-central-1"))
+    items = []
+    for i in range(0, len(job_ids), 100):
+        request = {table_name: {"Keys": [{"id": j} for j in job_ids[i:i + 100]]}}
+        for attempt in range(6):
+            r = db.batch_get_item(RequestItems=request)
+            items.extend(r.get("Responses", {}).get(table_name, []))
+            request = r.get("UnprocessedKeys") or {}
+            if not request:
+                break
+            time.sleep(min(0.05 * 2 ** attempt, 1.0))
+        if request:
+            print("JOBS NOT LOADED (still unprocessed):", len(request[table_name]["Keys"]))
+    return items
+
+
 @app.route("/login")
 def login():
-    return oauth.cognito.authorize_redirect("https://jobs.ruskodavid.hu/callback")
+    return oauth.cognito.authorize_redirect(f"{PUBLIC_BASE_URL}/callback")
 
 @app.route("/")
 def index():
@@ -111,17 +259,8 @@ def index():
         )
         user_jobs.extend(resp["Items"])
 
-    # 2. the shared job data, 100 keys at a time
-    region = os.environ.get("AWS_REGION", "eu-central-1")
-    db = boto3.resource("dynamodb", region_name=region)
-    job_ids = [uj["job_id"] for uj in user_jobs]
-    items = []
-    for i in range(0, len(job_ids), 100):
-        chunk = job_ids[i:i + 100]
-        r = db.batch_get_item(
-            RequestItems={os.environ["JOBS_TABLE"]: {"Keys": [{"id": j} for j in chunk]}}
-        )
-        items.extend(r["Responses"][os.environ["JOBS_TABLE"]])
+    # 2. the shared job data
+    items = batch_get_jobs([uj["job_id"] for uj in user_jobs])
 
     # 3. merge
     by_id = {j["id"]: j for j in items}
@@ -131,20 +270,9 @@ def index():
         if job:
             jobs.append({**job, **uj})
 
-    # 4. everything below is your original code, unchanged
-    for job in jobs:
-        job["age"] = age(job.get("posted_at") or job.get("first_seen"))
-        job.setdefault("status", "new")
-        job["score"] = int(job.get("score") or 0)
-        job["band"] = "high" if job["score"] >= 70 else "mid" if job["score"] >= 45 else "low"
-        desc = job.get("description")
-        lines = desc if isinstance(desc, list) else []
-        job["lines"] = [
-            {"text": l, "heading": l.rstrip().endswith(":") and len(l) < 60}
-            for l in lines
-        ]
-        last = job.get("last_seen")
-        job["stale"] = bool(last) and (datetime.now(timezone.utc) - datetime.fromisoformat(last)).days > 7
+    # 4. display fields
+    now = datetime.now(timezone.utc)
+    jobs = [prepare_job(job, now) for job in jobs]
 
     counts = {s: 0 for s in STATUSES}
     for job in jobs:
@@ -155,7 +283,7 @@ def index():
     if active != "all":
         jobs = [j for j in jobs if j["status"] == active]
 
-    jobs.sort(key=lambda j: (j["score"], j.get("first_seen", "")), reverse=True)
+    jobs.sort(key=lambda j: (j["score"], j["first_seen"]), reverse=True)
 
     return render_template("index.html", jobs=jobs, counts=counts,
                            active=active, statuses=STATUSES)
@@ -165,13 +293,26 @@ def index():
 
 @app.route("/status", methods=["POST"])
 def set_status():
-    get_table("USER_JOBS_TABLE").update_item(
-        Key={"user_id": session["user_id"], "job_id": request.form["id"]},
-        UpdateExpression="SET #s = :v",
-        ExpressionAttributeNames={"#s": "status"},
-        ExpressionAttributeValues={":v": request.form["status"]},
-    )
-    return redirect(request.referrer or url_for("index"))
+    # F-08: any status and any job id were accepted, and UpdateItem created missing rows.
+    job_id = request.form.get("id", "")
+    status = request.form.get("status", "")
+    if status not in STATUSES or not 0 < len(job_id.encode("utf-8")) <= 1024:
+        abort(400)
+    try:
+        get_table("USER_JOBS_TABLE").update_item(
+            Key={"user_id": session["user_id"], "job_id": job_id},
+            UpdateExpression="SET #s = :v",
+            ConditionExpression="attribute_exists(job_id)",
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues={":v": status},
+        )
+    except ClientError as e:
+        if e.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            abort(404)
+        raise
+    if from_script():
+        return "", 204
+    return redirect(back_url())
 
 
 if __name__ == "__main__":

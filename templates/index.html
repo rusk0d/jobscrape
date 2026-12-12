@@ -419,7 +419,7 @@
     <div class="top">
       <div class="brand">
         <h1>jobscrape</h1>
-        <span class="count mono">{{ counts['all'] }} tracked{% if last_scrape %} · last scrape {{ last_scrape }}{% endif %}</span>
+        <span class="count mono">{{ counts['all'] }} tracked</span>
       </div>
       <a class="signout" href="/logout">Sign out</a>
     </div>
@@ -477,7 +477,7 @@
           <h2 class="title"><a href="{{ job.link }}" target="_blank" rel="noopener">{{ job.title }}</a></h2>
           <form method="post" action="/status">
             <input type="hidden" name="id" value="{{ job.id }}">
-            <select name="status" onchange="this.form.submit()" aria-label="Status">
+            <select name="status" class="statussel" aria-label="Status">
               {% for s in statuses %}
               <option value="{{ s }}" {% if job.status == s %}selected{% endif %}>{{ s|capitalize }}</option>
               {% endfor %}
@@ -524,7 +524,7 @@
   </div>
 </div>
 
-<script>
+<script nonce="{{ csp_nonce() }}">
 (function () {
   var SAVE_STATUS = 'interested';
   var DISMISS_STATUS = 'dismissed';
@@ -541,6 +541,11 @@
   var bulkDismiss = document.getElementById('bulkDismiss');
   var bulkSave  = document.getElementById('bulkSave');
   var selClear  = document.getElementById('selClear');
+
+  // status dropdown submits its form (was an inline onchange, which the CSP blocks)
+  document.querySelectorAll('.statussel').forEach(function (sel) {
+    sel.addEventListener('change', function () { sel.form.submit(); });
+  });
 
   if (!jobs.length) return;
 
@@ -606,7 +611,10 @@
   });
   document.querySelectorAll('.why').forEach(function (d) {
     d.addEventListener('toggle', function () {
-      var btn = document.querySelector('.score[data-target="' + d.id + '"]');
+      // look the button up through the DOM, not a selector built from the id (F-20: an id with a
+      // quote made querySelector throw)
+      var row = d.closest('.job');
+      var btn = row && row.querySelector('.score[data-target]');
       if (btn) btn.setAttribute('aria-expanded', String(d.open));
     });
   });
@@ -624,7 +632,7 @@
     box.addEventListener('change', function () {
       var id = box.dataset.id;
       selected[id] = box.checked;
-      var row = document.querySelector('.job[data-id="' + id + '"]');
+      var row = box.closest('.job');
       if (row) row.classList.toggle('is-selected', box.checked);
       refreshSelbar();
     });
@@ -643,10 +651,19 @@
     Promise.all(ids.map(function (id) {
       return fetch('/status', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        redirect: 'manual',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Requested-With': 'fetch' },
         body: 'id=' + encodeURIComponent(id) + '&status=' + encodeURIComponent(status)
-      });
-    })).then(function () {
+      }).then(function (r) {
+        // 204 is a success; 401 (signed out), 4xx/5xx or a redirect is a failure (F-20)
+        return r.status === 204;
+      }, function () { return false; });
+    })).then(function (results) {
+      var failed = results.filter(function (ok) { return !ok; }).length;
+      if (failed) {
+        alert(failed + ' of ' + results.length + ' changes failed. The page will reload; ' +
+              'if you were signed out, sign in and try again.');
+      }
       window.location.reload();
     });
   }
