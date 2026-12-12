@@ -84,14 +84,16 @@ def main():
     print("saved to jobs:", job["title"])
 
     match = scrap.score_job(job, user.get("profile", ""))
-    print("score:", match.get("score"), "-", match.get("reason"))
+    if match is None:
+        raise SystemExit("not scored (Bedrock or parse failure, see above); job saved, user_jobs not written")
+    print("score:", match["score"], "-", match["reason"])
 
     uj_t.put_item(Item={
         "user_id": user["user_id"],
         "job_id": job["id"],
         "status": STATUS,
-        "score": match.get("score", 0),
-        "reason": match.get("reason", ""),
+        "score": match["score"],
+        "reason": match["reason"],
         "first_seen": now,
     })
     print("saved to user_jobs as:", STATUS)

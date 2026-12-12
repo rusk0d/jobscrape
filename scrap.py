@@ -279,19 +279,51 @@ def score_job(job, profile):
         modelId="eu.anthropic.claude-haiku-4-5-20251001-v1:0",
         body=body,
         )
+        result = json.loads(response["body"].read())
+        text = result["content"][0]["text"]
     except Exception as e:
         print("BEDROCK FAILED:", e)
-        return {}
+        return None
 
-    result = json.loads(response["body"].read())
-    text = result["content"][0]["text"].strip()
-    if text.startswith("```"):
-        text = text.split("```")[1].removeprefix("json").strip()
+    match = parse_score(text)
+    if match is None:
+        print("PARSE FAILED:", repr(text[:300]))
+    return match
+
+
+_JSON_OBJECT = re.compile(r"\{.*\}", re.S)
+
+
+def parse_score(text):
+    """The model's reply as {"score": int 0-100, "reason": str}, or None if it isn't one.
+
+    Accepts fences in any case, a preamble or a trailing note around the JSON object, and a score
+    given as a string or a float. Only score and reason are kept: other keys in the reply never
+    reach the alert or the database (audit F-03, F-06). None means "not scored", never 0.
+    """
+    if not isinstance(text, str):
+        return None
+    found = _JSON_OBJECT.search(text)
+    if not found:
+        return None
     try:
-        return json.loads(text)
+        data = json.loads(found.group(0))
     except json.JSONDecodeError:
-        print("PARSE FAILED:", repr(text))
-        return {}
+        return None
+    if not isinstance(data, dict):
+        return None
+    raw = data.get("score")
+    if isinstance(raw, bool):
+        return None
+    try:
+        score = int(round(float(raw)))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    reason = data.get("reason")
+    return {
+        "score": max(0, min(100, score)),
+        "reason": str(reason)[:300] if reason is not None else "",
+    }
 
 def fetch_sr_details(company, job_id):
     time.sleep(1)
@@ -363,18 +395,20 @@ def score_for_user(user, jobs):
             continue
 
         match = score_job(job, user.get("profile", ""))
+        if match is None:
+            continue
 
         table.put_item(Item={
             "user_id": user["user_id"],
             "job_id": job["id"],
             "status": "new",
-            "score": match.get("score", 0),
-            "reason": match.get("reason", ""),
+            "score": match["score"],
+            "reason": match["reason"],
             "first_seen": now,
         })
 
-        if match.get("score", 0) >= threshold:
-            alerts.append({**job, **match})
+        if match["score"] >= threshold:
+            alerts.append({**job, "score": match["score"], "reason": match["reason"]})
 
     print(f"{user['user_id'][:8]}: skipped {skipped} of {len(jobs)} by title (SKIP_TITLE_WORDS)")
     return alerts
