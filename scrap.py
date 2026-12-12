@@ -20,21 +20,6 @@ except ImportError:   # on Lambda: the settings are the function's environment v
 load_dotenv()
 
 
-SEARCHES = [
-    "https://www.profession.hu/allasok/budapest/1,0,23,cloud%401%401?keywordsearch&rss",
-    "https://www.profession.hu/allasok/budapest/1,0,23,devops%401%401?keywordsearch&rss",
-    "https://www.profession.hu/allasok/budapest/1,0,23,sysadmin%401%401?keywordsearch&rss",
-    "https://www.profession.hu/allasok/budapest/1,0,23,terraform%401%401?keywordsearch&rss",
-    "https://www.profession.hu/allasok/budapest/1,0,23,aws%401%401?keywordsearch&rss",
-    "https://www.profession.hu/allasok/budapest/1,0,23,rendszergazda%401%401?keywordsearch&rss",
-    "https://www.profession.hu/allasok/budapest/1,0,23,linux%401%401?keywordsearch&rss",
-    "https://www.profession.hu/allasok/budapest/1,0,23,infrastruktúra%401%401?keywordsearch&rss",
-    "https://www.profession.hu/allasok/budapest/1,0,23,docker%401%401?keywordsearch&rss",	
-    "https://www.profession.hu/allasok/budapest/1,0,23,automatizálás%401%401?keywordsearch&rss",
-    "https://www.profession.hu/allasok/budapest/1,0,23,uzemelteto%401%401?keywordsearch&rss",
-	
-]
-
 INCLUDE = ["cloud", "aws", "sysadmin", "system administrator", "devops", "terraform", "rendszergazda", "rendszeruzemelte", "alkalmazas tamogat", "it administrator", "it support"]
 EXCLUDE = ["Sales & Guest Relations Representative","Breakfast","german", "német", "deutsch", "francia", "french", "pénztáros", "recepciós"]
 

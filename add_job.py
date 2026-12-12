@@ -4,8 +4,8 @@ Edit the block below, then run:  python3 add_job.py
 """
 from dotenv import load_dotenv
 load_dotenv()
-import boto3
 import os
+from botocore.exceptions import ClientError
 from datetime import datetime, timezone
 
 import scrap  # reuse score_job and get_users
@@ -62,10 +62,9 @@ Nagyvállalati vagy közigazgatási IT környezetben szerzett tapasztalat
 
 
 def main():
-    region = os.environ.get("AWS_REGION", "eu-central-1")
-    db = boto3.resource("dynamodb", region_name=region)
-    jobs_t = db.Table("jobs")
-    uj_t = db.Table("user_jobs")
+    # Table names from the settings like the Lambda (F-19: they were hard-coded here).
+    jobs_t = scrap.jobs_table()
+    uj_t = scrap.user_jobs_table()
 
     now = datetime.now(timezone.utc).isoformat()
     lines = [l.strip() for l in DESCRIPTION.strip().split("\n") if l.strip()]
@@ -76,6 +75,10 @@ def main():
     if user is None:
         raise SystemExit(f"No users row with email {USER_EMAIL!r}")
 
+    # Running the script twice must not reset a status or first_seen (F-19: plain put_item did).
+    if "Item" in uj_t.get_item(Key={"user_id": user["user_id"], "job_id": JOB["id"]}):
+        raise SystemExit("already in this user's list; nothing changed")
+
     job = {
         **JOB,
         "description": lines,
@@ -84,12 +87,17 @@ def main():
         "first_seen": now,
         "last_seen": now,
     }
-    jobs_t.put_item(Item=job)
-    print("saved to jobs:", job["title"])
+    try:
+        jobs_t.put_item(Item=job, ConditionExpression="attribute_not_exists(id)")
+        print("saved to jobs:", job["title"])
+    except ClientError as e:
+        if e.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            raise
+        print("already in jobs, kept as it is:", job["title"])
 
     match = scrap.score_job(job, user.get("profile", ""))
     if match is None:
-        raise SystemExit("not scored (Bedrock or parse failure, see above); job saved, user_jobs not written")
+        raise SystemExit("not scored (Bedrock or parse failure, see above); user_jobs not written")
     print("score:", match["score"], "-", match["reason"])
 
     uj_t.put_item(Item={
@@ -99,7 +107,7 @@ def main():
         "score": match["score"],
         "reason": match["reason"],
         "first_seen": now,
-    })
+    }, ConditionExpression="attribute_not_exists(job_id)")
     print("saved to user_jobs as:", STATUS)
 
 

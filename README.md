@@ -59,8 +59,10 @@ About fifteen Hungarian job sources were evaluated. Four are used, chosen where 
    cd jobscrape
    ```
 
-2. **Install dependencies**
+2. **Install dependencies** (in a virtualenv: the tests need them too)
    ```bash
+   python3 -m venv venv
+   . venv/bin/activate
    pip install -r requirements.txt
    ```
 
@@ -189,6 +191,16 @@ add_job.py
 - [ ] Support other languages beyond Hungarian
 
 ## Development
+
+Run the tests (pure code, no AWS or network needed) inside the virtualenv:
+
+```bash
+python -m unittest discover tests
+```
+
+They cover the title filter, the model reply parser, the scoring request, the source parsers on
+malformed input and the dashboard's helpers and request checks. Anything that reads or writes
+DynamoDB is checked against real tables (see CLAUDE.md), not in these tests.
 
 This is a personal tool for job matching. The codebase is available for reference, learning, or adaptation to other job markets.
 
