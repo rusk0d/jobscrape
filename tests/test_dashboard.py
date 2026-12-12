@@ -1,4 +1,4 @@
-"""Dashboard helpers and request checks that need no AWS (audit F-07, F-08, F-09, F-17, F-18).
+"""Dashboard helpers and request checks that need no AWS (audit F-07, F-08, F-09, F-16, F-17, F-18, F-20).
 Run with python -m unittest discover tests"""
 import os
 import unittest
@@ -98,6 +98,36 @@ class Requests(unittest.TestCase):
             self.assertEqual(dashboard.back_url(), "/?status=applied")
         with dashboard.app.test_request_context(headers={"Referer": "javascript:alert(1)"}):
             self.assertEqual(dashboard.back_url(), "/")
+
+
+class LinksAndHeaders(unittest.TestCase):
+    def test_safe_link(self):
+        self.assertEqual(dashboard.safe_link("https://jobs.example/1"), "https://jobs.example/1")
+        self.assertEqual(dashboard.safe_link(" javascript:alert(1)"), "#")
+        self.assertEqual(dashboard.safe_link("JaVaScRiPt:alert(1)"), "#")
+        self.assertEqual(dashboard.safe_link("data:text/html,x"), "#")
+        self.assertEqual(dashboard.safe_link(None), "#")
+        self.assertEqual(dashboard.prepare_job({"link": "javascript:x"}, NOW)["link"], "#")
+
+    def test_csp_header_and_nonce(self):
+        r = dashboard.app.test_client().get("/")  # not signed in: the redirect still carries the headers
+        csp = r.headers["Content-Security-Policy"]
+        self.assertIn("script-src 'nonce-", csp)
+        self.assertNotIn("unsafe-inline' https://fonts.gstatic", csp)
+        self.assertNotIn("script-src 'unsafe-inline'", csp)
+
+    def test_template_has_no_inline_handlers_and_nonced_script(self):
+        with open(os.path.join(os.path.dirname(dashboard.__file__), "templates", "index.html")) as f:
+            html = f.read()
+        import re
+        self.assertEqual(re.findall(r"\son[a-z]+=", html), [])
+        self.assertEqual(re.findall(r"<script[^>]*>", html), ['<script nonce="{{ csp_nonce() }}">'])
+
+    def test_script_requests_get_status_codes(self):
+        signed_out = dashboard.app.test_client().post(
+            "/status", data={"id": "j1", "status": "applied"},
+            headers={"Origin": "https://dashboard.example.test", "X-Requested-With": "fetch"})
+        self.assertEqual(signed_out.status_code, 401)
 
 
 if __name__ == "__main__":

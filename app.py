@@ -1,4 +1,5 @@
 import os
+import secrets
 import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
@@ -8,7 +9,7 @@ import boto3
 from boto3.dynamodb.conditions import Key
 from dotenv import load_dotenv
 from botocore.exceptions import ClientError
-from flask import Flask, abort, redirect, render_template, request, url_for, session
+from flask import Flask, abort, g, redirect, render_template, request, url_for, session
 
 load_dotenv()
 
@@ -58,7 +59,14 @@ def require_login():
     if request.endpoint in ("login", "callback", "static"):
         return
     if "user_id" not in session:
+        if from_script():
+            abort(401)  # the page's fetch() can't follow a redirect to the login page
         return redirect(url_for("login"))
+
+
+def from_script():
+    """The bulk actions' fetch() calls mark themselves, to get a status code instead of a redirect."""
+    return request.headers.get("X-Requested-With") == "fetch"
 
 
 def origin_of(url):
@@ -77,6 +85,39 @@ def same_origin_writes():
         origin = origin_of(request.headers.get("Referer"))
     if origin != PUBLIC_ORIGIN:
         abort(403)
+
+
+@app.after_request
+def security_headers(response):
+    """CSP (F-16): scripts only with this request's nonce, so a script slipped into scraped data
+    can't run. Inline styles and Google Fonts stay allowed for the existing design."""
+    response.headers["Content-Security-Policy"] = (
+        f"default-src 'self'; script-src 'nonce-{csp_nonce()}'; "
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; "
+        "img-src 'self' data:; connect-src 'self'; form-action 'self'; "
+        "frame-ancestors 'none'; base-uri 'none'; object-src 'none'"
+    )
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+@app.context_processor
+def template_globals():
+    return {"csp_nonce": csp_nonce}
+
+
+def csp_nonce():
+    if "csp_nonce" not in g:
+        g.csp_nonce = secrets.token_urlsafe(16)
+    return g.csp_nonce
+
+
+def safe_link(link):
+    """The job's link if it is http(s), else '#': a scraped javascript: or data: URL would run on
+    click in the dashboard (F-16)."""
+    if isinstance(link, str) and urlsplit(link.strip()).scheme.lower() in ("http", "https"):
+        return link.strip()
+    return "#"
 
 
 def back_url():
@@ -162,6 +203,7 @@ def prepare_job(job, now):
     """The fields the template shows, from one merged jobs + user_jobs row. Tolerates any stored
     value: a bad row shows with defaults instead of failing the page (F-09)."""
     job["age"] = age(job.get("posted_at") or job.get("first_seen"))
+    job["link"] = safe_link(job.get("link"))
     if not isinstance(job.get("status"), str) or not job["status"]:
         job["status"] = "new"
     job["score"] = to_score(job.get("score"))
@@ -268,6 +310,8 @@ def set_status():
         if e.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
             abort(404)
         raise
+    if from_script():
+        return "", 204
     return redirect(back_url())
 
 
