@@ -1,6 +1,7 @@
 # Deploys scrap.py to the Lambda after a merge to main (issue #10), or by hand from the Actions tab.
-# Does nothing until the repository variable AWS_DEPLOY_ROLE_ARN is set: the IAM role GitHub
-# assumes through OIDC (no stored AWS keys). See "Automatic Lambda deploys" in the README.
+# Does nothing until the repository secret AWS_DEPLOY_ROLE_ARN is set: the IAM role GitHub assumes
+# through OIDC (no stored AWS keys). It is a secret, not a variable, because the ARN contains the
+# AWS account ID and this repo's Actions logs are public. See "Automatic Lambda deploys" in the README.
 # The dashboard is not deployed from here: that needs sudo on the host.
 name: deploy-lambda
 
@@ -19,8 +20,21 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  check:
+    # a job-level "if" can't read secrets, so this job reports whether the role is configured
+    runs-on: ubuntu-latest
+    outputs:
+      enabled: ${{ steps.role.outputs.enabled }}
+    steps:
+      - id: role
+        env:
+          ROLE: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+        run: |
+          if [ -n "$ROLE" ]; then echo "enabled=true"; else echo "enabled=false"; fi >> "$GITHUB_OUTPUT"
+
   deploy:
-    if: vars.AWS_DEPLOY_ROLE_ARN != ''
+    needs: check
+    if: needs.check.outputs.enabled == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: production
@@ -59,8 +73,9 @@ jobs:
           python -c 'import sys; sys.path.insert(0, "lambda.zip"); import scrap, feedparser, requests; assert callable(scrap.lambda_handler); print("imports ok")'
       - uses: aws-actions/configure-aws-credentials@v6
         with:
-          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
       - name: Upload and check
         run: |
           aws lambda update-function-code --function-name "$FUNCTION_NAME" \
