@@ -1,5 +1,7 @@
 import os
+import time
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from authlib.integrations.flask_client import OAuth
 import boto3
 from boto3.dynamodb.conditions import Key
@@ -54,7 +56,12 @@ def callback():
         token = oauth.cognito.authorize_access_token()
     except Exception:
         return redirect(url_for("login"))
-    user = token.get("userinfo")
+    user = token.get("userinfo") or {}
+    if not user.get("sub"):
+        # F-18: a token without userinfo or sub used to raise and return 500.
+        print("LOGIN FAILED: token without userinfo.sub")
+        return redirect(url_for("login"))
+    session.clear()
     session["user_id"] = user["sub"]
     session["email"] = user.get("email", "")
     return redirect(url_for("index"))
@@ -76,13 +83,30 @@ def get_table(name):
     return boto3.resource("dynamodb", region_name=region).Table(os.environ[name])
 
 
+def parse_ts(value):
+    """An aware datetime from an ISO timestamp, or None. Accepts a 'Z' suffix (any Python 3.9+) and
+    takes a naive time as UTC: one odd value used to make the whole dashboard return 500 (F-09)."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        ts = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+
+
+def to_score(value):
+    """A stored score as an int 0-100; anything unreadable counts as 0."""
+    try:
+        return max(0, min(100, int(Decimal(str(value)))))
+    except (InvalidOperation, ValueError, TypeError, OverflowError):
+        return 0
+
+
 def age(iso):
     """Turn an ISO timestamp into 'today' / '3 days ago'."""
-    if not iso:
-        return ""
-    try:
-        seen = datetime.fromisoformat(iso)
-    except ValueError:
+    seen = parse_ts(iso)
+    if seen is None:
         return ""
     days = (datetime.now(timezone.utc) - seen).days
     if days <= 0:
@@ -90,6 +114,46 @@ def age(iso):
     if days == 1:
         return "yesterday"
     return f"{days} days ago"
+
+
+def prepare_job(job, now):
+    """The fields the template shows, from one merged jobs + user_jobs row. Tolerates any stored
+    value: a bad row shows with defaults instead of failing the page (F-09)."""
+    job["age"] = age(job.get("posted_at") or job.get("first_seen"))
+    if not isinstance(job.get("status"), str) or not job["status"]:
+        job["status"] = "new"
+    job["score"] = to_score(job.get("score"))
+    job["band"] = "high" if job["score"] >= 70 else "mid" if job["score"] >= 45 else "low"
+    desc = job.get("description")
+    lines = [str(l) for l in desc if l is not None] if isinstance(desc, list) else []
+    job["lines"] = [
+        {"text": l, "heading": l.rstrip().endswith(":") and len(l) < 60}
+        for l in lines
+    ]
+    last = parse_ts(job.get("last_seen"))
+    job["stale"] = last is not None and (now - last).days > 7
+    job["first_seen"] = job.get("first_seen") if isinstance(job.get("first_seen"), str) else ""
+    return job
+
+
+def batch_get_jobs(job_ids):
+    """Jobs items for the ids, 100 keys per request, retrying UnprocessedKeys: DynamoDB returns them
+    when throttled or near the 16 MB response limit, and they used to vanish from the page (F-10)."""
+    table_name = os.environ["JOBS_TABLE"]
+    db = boto3.resource("dynamodb", region_name=os.environ.get("AWS_REGION", "eu-central-1"))
+    items = []
+    for i in range(0, len(job_ids), 100):
+        request = {table_name: {"Keys": [{"id": j} for j in job_ids[i:i + 100]]}}
+        for attempt in range(6):
+            r = db.batch_get_item(RequestItems=request)
+            items.extend(r.get("Responses", {}).get(table_name, []))
+            request = r.get("UnprocessedKeys") or {}
+            if not request:
+                break
+            time.sleep(min(0.05 * 2 ** attempt, 1.0))
+        if request:
+            print("JOBS NOT LOADED (still unprocessed):", len(request[table_name]["Keys"]))
+    return items
 
 
 @app.route("/login")
@@ -111,17 +175,8 @@ def index():
         )
         user_jobs.extend(resp["Items"])
 
-    # 2. the shared job data, 100 keys at a time
-    region = os.environ.get("AWS_REGION", "eu-central-1")
-    db = boto3.resource("dynamodb", region_name=region)
-    job_ids = [uj["job_id"] for uj in user_jobs]
-    items = []
-    for i in range(0, len(job_ids), 100):
-        chunk = job_ids[i:i + 100]
-        r = db.batch_get_item(
-            RequestItems={os.environ["JOBS_TABLE"]: {"Keys": [{"id": j} for j in chunk]}}
-        )
-        items.extend(r["Responses"][os.environ["JOBS_TABLE"]])
+    # 2. the shared job data
+    items = batch_get_jobs([uj["job_id"] for uj in user_jobs])
 
     # 3. merge
     by_id = {j["id"]: j for j in items}
@@ -131,20 +186,9 @@ def index():
         if job:
             jobs.append({**job, **uj})
 
-    # 4. everything below is your original code, unchanged
-    for job in jobs:
-        job["age"] = age(job.get("posted_at") or job.get("first_seen"))
-        job.setdefault("status", "new")
-        job["score"] = int(job.get("score") or 0)
-        job["band"] = "high" if job["score"] >= 70 else "mid" if job["score"] >= 45 else "low"
-        desc = job.get("description")
-        lines = desc if isinstance(desc, list) else []
-        job["lines"] = [
-            {"text": l, "heading": l.rstrip().endswith(":") and len(l) < 60}
-            for l in lines
-        ]
-        last = job.get("last_seen")
-        job["stale"] = bool(last) and (datetime.now(timezone.utc) - datetime.fromisoformat(last)).days > 7
+    # 4. display fields
+    now = datetime.now(timezone.utc)
+    jobs = [prepare_job(job, now) for job in jobs]
 
     counts = {s: 0 for s in STATUSES}
     for job in jobs:
@@ -155,7 +199,7 @@ def index():
     if active != "all":
         jobs = [j for j in jobs if j["status"] == active]
 
-    jobs.sort(key=lambda j: (j["score"], j.get("first_seen", "")), reverse=True)
+    jobs.sort(key=lambda j: (j["score"], j["first_seen"]), reverse=True)
 
     return render_template("index.html", jobs=jobs, counts=counts,
                            active=active, statuses=STATUSES)
