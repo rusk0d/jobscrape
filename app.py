@@ -1,12 +1,14 @@
 import os
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit
 from decimal import Decimal, InvalidOperation
 from authlib.integrations.flask_client import OAuth
 import boto3
 from boto3.dynamodb.conditions import Key
 from dotenv import load_dotenv
-from flask import Flask, redirect, render_template, request, url_for, session
+from botocore.exceptions import ClientError
+from flask import Flask, abort, redirect, render_template, request, url_for, session
 
 load_dotenv()
 
@@ -18,6 +20,13 @@ app.secret_key = os.environ["FLASK_SECRET_KEY"]
 # logout redirect. Kept out of the code because the repo is public (audit F-12).
 PUBLIC_BASE_URL = os.environ["PUBLIC_BASE_URL"].rstrip("/")
 # A pool id starts with its region ("eu-central-1_AbC123").
+PUBLIC_ORIGIN = "{0.scheme}://{0.netloc}".format(urlsplit(PUBLIC_BASE_URL))
+# F-07: the cookie was neither Secure nor SameSite, and a copied cookie stayed valid for 31 days.
+app.config.update(
+    SESSION_COOKIE_SECURE=PUBLIC_BASE_URL.startswith("https://"),
+    SESSION_COOKIE_SAMESITE="Lax",
+    PERMANENT_SESSION_LIFETIME=timedelta(days=7),
+)
 COGNITO_POOL_ID = os.environ["COGNITO_POOL_ID"]
 COGNITO_REGION = os.environ.get("COGNITO_REGION") or COGNITO_POOL_ID.split("_")[0]
 oauth = OAuth(app)
@@ -50,6 +59,33 @@ def require_login():
         return
     if "user_id" not in session:
         return redirect(url_for("login"))
+
+
+def origin_of(url):
+    parts = urlsplit(url or "")
+    return f"{parts.scheme}://{parts.netloc}" if parts.scheme and parts.netloc else None
+
+
+@app.before_request
+def same_origin_writes():
+    """Refuse a write that doesn't come from the dashboard's own pages (F-07: any site could post
+    to /status). Browsers send Origin on every POST; Referer is the fallback."""
+    if request.method in ("GET", "HEAD", "OPTIONS"):
+        return
+    origin = request.headers.get("Origin")
+    if origin is None or origin == "null":
+        origin = origin_of(request.headers.get("Referer"))
+    if origin != PUBLIC_ORIGIN:
+        abort(403)
+
+
+def back_url():
+    """Where to go after a status change: the referring dashboard page, never another site (F-17)."""
+    referrer = request.referrer
+    if referrer and origin_of(referrer) == PUBLIC_ORIGIN:
+        parts = urlsplit(referrer)
+        return (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+    return url_for("index")
 
 
 
@@ -215,13 +251,24 @@ def index():
 
 @app.route("/status", methods=["POST"])
 def set_status():
-    get_table("USER_JOBS_TABLE").update_item(
-        Key={"user_id": session["user_id"], "job_id": request.form["id"]},
-        UpdateExpression="SET #s = :v",
-        ExpressionAttributeNames={"#s": "status"},
-        ExpressionAttributeValues={":v": request.form["status"]},
-    )
-    return redirect(request.referrer or url_for("index"))
+    # F-08: any status and any job id were accepted, and UpdateItem created missing rows.
+    job_id = request.form.get("id", "")
+    status = request.form.get("status", "")
+    if status not in STATUSES or not 0 < len(job_id.encode("utf-8")) <= 1024:
+        abort(400)
+    try:
+        get_table("USER_JOBS_TABLE").update_item(
+            Key={"user_id": session["user_id"], "job_id": job_id},
+            UpdateExpression="SET #s = :v",
+            ConditionExpression="attribute_exists(job_id)",
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues={":v": status},
+        )
+    except ClientError as e:
+        if e.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            abort(404)
+        raise
+    return redirect(back_url())
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Dashboard helpers and request checks that need no AWS (audit F-09, F-18).
+"""Dashboard helpers and request checks that need no AWS (audit F-07, F-08, F-09, F-17, F-18).
 Run with python -m unittest discover tests"""
 import os
 import unittest
@@ -60,6 +60,44 @@ class Callback(unittest.TestCase):
                 self.assertTrue(r.headers["Location"].endswith("/login"))
         finally:
             dashboard.oauth.cognito.authorize_access_token = original
+
+
+class Requests(unittest.TestCase):
+    def setUp(self):
+        self.client = dashboard.app.test_client()
+        with self.client.session_transaction() as s:
+            s["user_id"] = "user-a"
+        self.same_origin = {"Origin": "https://dashboard.example.test"}
+
+    def post(self, data, headers=None):
+        return self.client.post("/status", data=data, headers=self.same_origin if headers is None else headers)
+
+    def test_status_rejects_bad_input_before_touching_dynamodb(self):
+        self.assertEqual(self.post({"id": "j1", "status": "<script>"}).status_code, 400)
+        self.assertEqual(self.post({"id": "", "status": "applied"}).status_code, 400)
+        self.assertEqual(self.post({"id": "x" * 1025, "status": "applied"}).status_code, 400)
+        self.assertEqual(self.post({"status": "applied"}).status_code, 400)
+
+    def test_cross_site_post_refused(self):
+        evil = {"Origin": "https://evil.example"}
+        self.assertEqual(self.post({"id": "j1", "status": "dismissed"}, evil).status_code, 403)
+        self.assertEqual(self.post({"id": "j1", "status": "dismissed"},
+                                   {"Referer": "https://evil.example/page"}).status_code, 403)
+        self.assertEqual(self.post({"id": "j1", "status": "dismissed"}, {}).status_code, 403)
+
+    def test_session_cookie_flags(self):
+        cfg = dashboard.app.config
+        self.assertTrue(cfg["SESSION_COOKIE_SECURE"])
+        self.assertEqual(cfg["SESSION_COOKIE_SAMESITE"], "Lax")
+        self.assertLessEqual(cfg["PERMANENT_SESSION_LIFETIME"], timedelta(days=7))
+
+    def test_back_target_is_same_site_only(self):
+        with dashboard.app.test_request_context(headers={"Referer": "https://evil.example/phish"}):
+            self.assertEqual(dashboard.back_url(), "/")
+        with dashboard.app.test_request_context(headers={"Referer": "https://dashboard.example.test/?status=applied"}):
+            self.assertEqual(dashboard.back_url(), "/?status=applied")
+        with dashboard.app.test_request_context(headers={"Referer": "javascript:alert(1)"}):
+            self.assertEqual(dashboard.back_url(), "/")
 
 
 if __name__ == "__main__":
