@@ -654,6 +654,12 @@ MAX_JOBS_PER_RUN = int(os.environ.get("MAX_JOBS_PER_RUN", "60"))
 TIME_RESERVE_MS = 120_000  # left for the alert emails and the log
 
 
+def time_reserve(start_remaining_ms):
+    """Time to keep free at the end: 2 minutes, but never more than a quarter of the run,
+    so a Lambda with a short timeout still scores jobs."""
+    return min(TIME_RESERVE_MS, start_remaining_ms // 4)
+
+
 def run(context=None):
     users = valid_users(get_users())
     jobs = fetch_all(users)
@@ -666,9 +672,10 @@ def run(context=None):
         todo = todo[:MAX_JOBS_PER_RUN]
     alerts = {u["user_id"]: [] for u in users}
     tally = {u["user_id"]: {} for u in users}
+    reserve = time_reserve(context.get_remaining_time_in_millis()) if context is not None else 0
     processed = 0
     for i, job in enumerate(todo, 1):
-        if context is not None and context.get_remaining_time_in_millis() < TIME_RESERVE_MS:
+        if context is not None and context.get_remaining_time_in_millis() < reserve:
             print(f"stopping early to stay inside the Lambda timeout: {len(todo) - processed} job(s) left for the next run")
             break
         processed += 1
