@@ -2,13 +2,15 @@
 
 Edit the block below, then run:  python3 add_job.py
 """
-from dotenv import load_dotenv
-load_dotenv()
 import os
-from botocore.exceptions import ClientError
 from datetime import datetime, timezone
 
+from botocore.exceptions import ClientError
+from dotenv import load_dotenv
+
 import scrap  # reuse score_job and get_users
+
+load_dotenv()
 
 # ---------------------------------------------------------------- edit me
 
@@ -67,7 +69,7 @@ def main():
     uj_t = scrap.user_jobs_table()
 
     now = datetime.now(timezone.utc).isoformat()
-    lines = [l.strip() for l in DESCRIPTION.strip().split("\n") if l.strip()]
+    lines = [line.strip() for line in DESCRIPTION.strip().split("\n") if line.strip()]
 
     if not USER_EMAIL:
         raise SystemExit("Set USER_EMAIL (in your settings file) to the email of the users row this job is for")

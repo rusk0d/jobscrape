@@ -1,0 +1,5 @@
+# Code checks, used by CI and the pre-commit hook. Not needed on Lambda or the dashboard host.
+-r requirements.txt
+ruff==0.17.7
+mypy==2.4.1
+pre-commit==4.4.0

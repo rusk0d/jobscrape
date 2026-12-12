@@ -42,7 +42,7 @@ class PrepareJob(unittest.TestCase):
                 job = dashboard.prepare_job(dict(row), NOW)
                 self.assertTrue(0 <= job["score"] <= 100)
                 self.assertIsInstance(job["first_seen"], str)
-                self.assertTrue(all(isinstance(l["text"], str) for l in job["lines"]))
+                self.assertTrue(all(isinstance(line["text"], str) for line in job["lines"]))
 
     def test_values(self):
         job = dashboard.prepare_job({"score": Decimal("72.5"), "last_seen": "2026-12-01T10:00:00+00:00",

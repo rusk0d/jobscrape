@@ -1,0 +1,18 @@
+# Settings for the code checks only (the project is not a package). CI runs both on every PR.
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+# pycodestyle, pyflakes, warnings, bugbear, import order
+select = ["E", "F", "W", "B", "I"]
+
+[tool.ruff.lint.per-file-ignores]
+# the tests set environment variables before importing app.py and scrap.py
+"tests/*" = ["E402"]
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+files = ["scrap.py", "app.py", "add_job.py"]

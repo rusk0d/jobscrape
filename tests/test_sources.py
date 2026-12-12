@@ -73,9 +73,8 @@ class SmartRecruiters(unittest.TestCase):
     def test_details_tolerate_odd_shapes(self):
         self.assertEqual(scrap.parse_sr_details({"experienceLevel": None, "jobAd": None}),
                          {"description": [], "experience": ""})
-        self.assertEqual(scrap.parse_sr_details(
-            {"jobAd": {"sections": {"a": {"text": "<p>One</p><p>Two</p>"}, "b": None, "c": {"text": 5}}}})["description"],
-            ["One", "Two"])
+        sections = {"a": {"text": "<p>One</p><p>Two</p>"}, "b": None, "c": {"text": 5}}
+        self.assertEqual(scrap.parse_sr_details({"jobAd": {"sections": sections}})["description"], ["One", "Two"])
         self.assertEqual(scrap.parse_sr_details(["not", "a", "dict"]), {})
 
 

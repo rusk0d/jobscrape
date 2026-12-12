@@ -2,15 +2,16 @@ import os
 import secrets
 import time
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urlsplit
 from decimal import Decimal, InvalidOperation
+from urllib.parse import urlsplit
+
+import boto3
 from authlib.integrations.base_client import OAuthError
 from authlib.integrations.flask_client import OAuth
-import boto3
 from boto3.dynamodb.conditions import Key
-from dotenv import load_dotenv
 from botocore.exceptions import ClientError
-from flask import Flask, abort, g, redirect, render_template, request, url_for, session
+from dotenv import load_dotenv
+from flask import Flask, abort, g, redirect, render_template, request, session, url_for
 
 load_dotenv()
 
@@ -221,10 +222,10 @@ def prepare_job(job, now):
     job["score"] = to_score(job.get("score"))
     job["band"] = "high" if job["score"] >= 70 else "mid" if job["score"] >= 45 else "low"
     desc = job.get("description")
-    lines = [str(l) for l in desc if l is not None] if isinstance(desc, list) else []
+    lines = [str(line) for line in desc if line is not None] if isinstance(desc, list) else []
     job["lines"] = [
-        {"text": l, "heading": l.rstrip().endswith(":") and len(l) < 60}
-        for l in lines
+        {"text": line, "heading": line.rstrip().endswith(":") and len(line) < 60}
+        for line in lines
     ]
     last = parse_ts(job.get("last_seen"))
     job["stale"] = last is not None and (now - last).days > 7
