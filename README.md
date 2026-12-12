@@ -111,6 +111,7 @@ python add_job.py
 - `USER_JOBS_TABLE`: DynamoDB table for user-job associations
 - `USERS_TABLE`: DynamoDB table for user profiles
 - `COMPANY_NAME`: SmartRecruiters company slug (optional: the source is skipped when unset)
+- `MAX_JOBS_PER_RUN`: Jobs enriched and scored per Lambda run (default 60); the rest wait for the next run
 - `SES_SOURCE_EMAIL`: Email address for sending alerts
 - `COGNITO_*`: Cognito configuration for web auth
 - `FLASK_SECRET_KEY`: Flask session secret

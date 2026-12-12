@@ -647,6 +647,13 @@ def valid_users(users):
     return ok
 
 
+# F-11: each job costs a 1 s pause, a page fetch and one model call per user, all in sequence, and
+# a Lambda stops at 15 minutes. Jobs over the cap, or left when time runs short, stay "saved" and
+# are picked up by the next run while they are still in a feed (they use none of their attempts).
+MAX_JOBS_PER_RUN = int(os.environ.get("MAX_JOBS_PER_RUN", "60"))
+TIME_RESERVE_MS = 120_000  # left for the alert emails and the log
+
+
 def run(context=None):
     users = valid_users(get_users())
     jobs = fetch_all(users)
@@ -654,9 +661,17 @@ def run(context=None):
     print(f"found {len(jobs)}, new {len(new_jobs)}, retry {len(retry_jobs)}")
 
     todo = retry_jobs + new_jobs
+    if len(todo) > MAX_JOBS_PER_RUN:
+        print(f"{len(todo) - MAX_JOBS_PER_RUN} job(s) over MAX_JOBS_PER_RUN={MAX_JOBS_PER_RUN}, left for the next run")
+        todo = todo[:MAX_JOBS_PER_RUN]
     alerts = {u["user_id"]: [] for u in users}
     tally = {u["user_id"]: {} for u in users}
+    processed = 0
     for i, job in enumerate(todo, 1):
+        if context is not None and context.get_remaining_time_in_millis() < TIME_RESERVE_MS:
+            print(f"stopping early to stay inside the Lambda timeout: {len(todo) - processed} job(s) left for the next run")
+            break
+        processed += 1
         print(f"{i}/{len(todo)} {job.get('title', '')[:40]}")
         try:
             process_job(job, users, alerts, tally)
@@ -675,7 +690,7 @@ def run(context=None):
             send_alerts(alerts[uid], user["email"])
         except Exception:
             print(f"ALERT FAILED for {uid[:8]}:", traceback.format_exc())
-    return {"found": len(jobs), "new": len(new_jobs), "retried": len(retry_jobs)}
+    return {"found": len(jobs), "new": len(new_jobs), "retried": len(retry_jobs), "processed": processed}
 
 
 def lambda_handler(event, context):
