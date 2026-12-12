@@ -203,6 +203,9 @@ They cover the title filter, the model reply parser, the scoring request, the so
 malformed input and the dashboard's helpers and request checks. Anything that reads or writes
 DynamoDB is checked against real tables (see CLAUDE.md), not in these tests.
 
+GitHub Actions runs them on every pull request and every push to `main`, on Python 3.12 (the
+dashboard host) and 3.14 (the Lambda runtime): `.github/workflows/tests.yml`.
+
 This is a personal tool for job matching. The codebase is available for reference, learning, or adaptation to other job markets.
 
 If you're building something similar:
