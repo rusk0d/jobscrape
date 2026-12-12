@@ -99,15 +99,19 @@ def main():
     if match is None:
         raise SystemExit("not scored (Bedrock or parse failure, see above); user_jobs not written")
     print("score:", match["score"], "-", match["reason"])
-
-    uj_t.put_item(Item={
+    item = {
         "user_id": user["user_id"],
         "job_id": job["id"],
         "status": STATUS,
         "score": match["score"],
         "reason": match["reason"],
         "first_seen": now,
-    }, ConditionExpression="attribute_not_exists(job_id)")
+    }
+    if match.get("red_flag"):
+        print("RED FLAG:", match["red_flag"])
+        item["red_flag"] = match["red_flag"]
+
+    uj_t.put_item(Item=item, ConditionExpression="attribute_not_exists(job_id)")
     print("saved to user_jobs as:", STATUS)
 
 
