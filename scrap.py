@@ -9,6 +9,8 @@ import html as htmllib
 import calendar
 import os
 import unicodedata
+import traceback
+from botocore.exceptions import ClientError
 try:
     from dotenv import load_dotenv
 except ImportError:   # on Lambda: the settings are the function's environment variables, no .env file
@@ -170,12 +172,18 @@ def fetch_smartrecruiters(company):
 
 
 def fetch_jsonld_details(url):
+    """Details from the page's JobPosting JSON-LD. None: the fetch failed, try again in a later run.
+    {}: the page has no JobPosting, so the job is scored on its title alone."""
     time.sleep(1)
     try:
-        html = requests.get(url, timeout=10, headers={"User-Agent": "Mozilla/5.0"}).text
-    except Exception as e:
-        print("FETCH FAILED:", e)
-        return {}
+        resp = requests.get(url, timeout=10, headers={"User-Agent": "Mozilla/5.0"})
+    except requests.RequestException as e:
+        print("FETCH FAILED:", url, e)
+        return None
+    if resp.status_code == 429 or resp.status_code >= 500:
+        print("FETCH FAILED:", url, "HTTP", resp.status_code)
+        return None
+    html = resp.text
     for m in re.finditer(r'<script[^>]*application/ld\+json[^>]*>(.*?)</script>', html, re.S):
         try:
             data = json.loads(m.group(1))
@@ -192,27 +200,50 @@ def fetch_jsonld_details(url):
     return {}
 
 
-def save_jobs(jobs):
-    now = datetime.now(timezone.utc).isoformat()
+# Pipeline state on a jobs item (audit F-01). A job used to count as handled as soon as it was
+# stored, so anything failing later in the run (a detail page, Bedrock, SES, the Lambda timeout)
+# lost it for good. Now:
+#   pipeline   "saved" until every user has been scored on it, then "scored". Items stored
+#              before this field existed have none and count as finished.
+#   attempts   runs that have worked on the job; after MAX_ATTEMPTS it is finished either way.
+#   scored_for user_ids already scored, so a retry never scores or alerts the same user twice.
+PIPELINE_PENDING = "saved"
+PIPELINE_DONE = "scored"
+MAX_ATTEMPTS = 3
+
+
+def jobs_table():
     region = os.environ.get("AWS_REGION", "eu-central-1")
-    table_name = os.environ.get("JOBS_TABLE", "jobs")
-    dynamodb = boto3.resource('dynamodb', region_name=region)
-    table = dynamodb.Table(table_name)
-    new_jobs = []
+    return boto3.resource("dynamodb", region_name=region).Table(os.environ.get("JOBS_TABLE", "jobs"))
+
+
+def save_jobs(jobs):
+    """Store jobs not seen before and refresh last_seen on the others.
+
+    Returns (new_jobs, retry_jobs). retry_jobs are stored jobs, still in a feed, whose pipeline
+    did not finish in an earlier run.
+    """
+    now = datetime.now(timezone.utc).isoformat()
+    table = jobs_table()
+    unique = {}
     for job in jobs:
-        response = table.get_item(Key={"id": job["id"]})
-        if "Item" in response:
+        unique.setdefault(job["id"], job)
+    new_jobs, retry_jobs = [], []
+    for job in unique.values():
+        item = table.get_item(Key={"id": job["id"]}).get("Item")
+        if item:
             table.update_item(Key={"id": job["id"]},
                               UpdateExpression='SET #ts = :val1',
                               ExpressionAttributeNames={'#ts': 'last_seen'},
-                              ExpressionAttributeValues={':val1': datetime.now(timezone.utc).isoformat()})
+                              ExpressionAttributeValues={':val1': now})
+            if item.get("pipeline") == PIPELINE_PENDING:
+                retry_jobs.append(item)
         else:
-            newjob = {**job, "status": "new", "first_seen": now, "last_seen": now}
-            new_jobs.append(newjob)
-
-
+            newjob = {**job, "status": "new", "first_seen": now, "last_seen": now,
+                      "pipeline": PIPELINE_PENDING, "attempts": 0, "scored_for": []}
             table.put_item(Item=newjob)
-    return new_jobs
+            new_jobs.append(newjob)
+    return new_jobs, retry_jobs
 
 
 
@@ -326,15 +357,16 @@ def parse_score(text):
     }
 
 def fetch_sr_details(company, job_id):
+    """Like fetch_jsonld_details: None when the fetch failed, a dict otherwise."""
     time.sleep(1)
     try:
         r = requests.get(
             f"https://api.smartrecruiters.com/v1/companies/{company}/postings/{job_id}",
             timeout=10,
         ).json()
-    except Exception as e:
+    except (requests.RequestException, ValueError) as e:
         print("SR FETCH FAILED:", e)
-        return {}
+        return None
     lines = []
     for key, sec in r.get("jobAd", {}).get("sections", {}).items():
         text = sec.get("text", "")
@@ -345,73 +377,89 @@ def fetch_sr_details(company, job_id):
         "experience": r.get("experienceLevel", {}).get("label", ""),
     }
 
-def enrich(new_jobs):
-    region = os.environ.get("AWS_REGION", "eu-central-1")
-    table_name = os.environ.get("JOBS_TABLE", "jobs")
-    table = boto3.resource("dynamodb", region_name=region).Table(table_name)
-    enriched = []
-    for i, job in enumerate(new_jobs, 1):
-        print(f"{i}/{len(new_jobs)} {job['title'][:40]}")
-        company_name = os.environ.get("COMPANY_NAME", "DeutscheTelekomITSolutions")
-        if job.get("source") == "SmartRecruiters":
-            details = fetch_sr_details(company_name, job["id"].split("/")[-1])
-        else:
-            details = fetch_jsonld_details(job["link"])
 
-        if not details:
-            continue
-        table.update_item(
-            Key={"id": job["id"]},
-            UpdateExpression="SET #d = :d, employer = :e, skills = :s, experience = :x",
-            ExpressionAttributeNames={"#d": "description"},
-            ExpressionAttributeValues={
-                ":d": details.get("description", []),
-                ":e": details.get("employer") or job.get("employer", ""),
-                ":s": details.get("skills") or job.get("skills", ""),
-				":x": details.get("experience") or job.get("experience", ""),
-            },
-        )
-        enriched.append({**job, **details})
-    return enriched
-
-def score_for_user(user, jobs):
+def user_jobs_table():
     region = os.environ.get("AWS_REGION", "eu-central-1")
-    table_name = os.environ.get("USER_JOBS_TABLE", "user_jobs")
-    table = boto3.resource("dynamodb", region_name=region).Table(table_name)
-    now = datetime.now(timezone.utc).isoformat()
-    include = [w.lower() for w in user.get("include", [])]
+    return boto3.resource("dynamodb", region_name=region).Table(os.environ.get("USER_JOBS_TABLE", "user_jobs"))
+
+
+def enrich_job(job, final_attempt):
+    """The job with its description and details, fetched once and stored on the jobs item.
+
+    None when the detail fetch failed and a later run may still succeed. On the final attempt, or
+    when the page has no JobPosting data, the job goes on as it is and is scored on its title
+    (audit F-04: such jobs used to be dropped and never scored).
+    """
+    if job.get("description"):
+        return job  # enriched in an earlier run
+    company_name = os.environ.get("COMPANY_NAME", "DeutscheTelekomITSolutions")
+    if job.get("source") == "SmartRecruiters":
+        details = fetch_sr_details(company_name, job["id"].split("/")[-1])
+    else:
+        details = fetch_jsonld_details(job["link"])
+    if details is None:
+        if not final_attempt:
+            return None
+        print("NO DETAILS after", MAX_ATTEMPTS, "runs, scoring on the title:", job["id"])
+        return job
+    if not details:
+        return job
+    jobs_table().update_item(
+        Key={"id": job["id"]},
+        UpdateExpression="SET #d = :d, employer = :e, skills = :s, experience = :x",
+        ExpressionAttributeNames={"#d": "description"},
+        ExpressionAttributeValues={
+            ":d": details.get("description", []),
+            ":e": details.get("employer") or job.get("employer", ""),
+            ":s": details.get("skills") or job.get("skills", ""),
+            ":x": details.get("experience") or job.get("experience", ""),
+        },
+    )
+    return {**job, **details}
+
+
+def score_for_user(user, job, final_attempt):
+    """Score one job for one user and store the user_jobs row.
+
+    Returns (result, alert). result is "scored", "excluded" (the user's exclude words), "skipped"
+    (SKIP_TITLE_WORDS) or "retry" (the model gave no usable answer; a later run tries again).
+    alert is the job with score and reason when the score reaches the user's threshold.
+    """
+    title = job.get("title", "").lower()
     exclude = [w.lower() for w in user.get("exclude", [])]
-    threshold = int(user.get("alert", 75))
-    alerts = []
-    skipped = 0
+    if exclude and any(w in title for w in exclude):
+        return "excluded", None
+    if skip_title(title):
+        return "skipped", None
 
-    for job in jobs:
-        title = job.get("title", "").lower()
+    match = score_job(job, user.get("profile", ""))
+    if match is None:
+        if not final_attempt:
+            return "retry", None
+        match = {"score": 0, "reason": f"Not scored: the model gave no usable answer in {MAX_ATTEMPTS} runs."}
 
-        if exclude and any(w in title for w in exclude):
-            continue
-        if skip_title(title):
-            skipped += 1
-            continue
+    try:
+        user_jobs_table().put_item(
+            Item={
+                "user_id": user["user_id"],
+                "job_id": job["id"],
+                "status": "new",
+                "score": match["score"],
+                "reason": match["reason"],
+                "first_seen": datetime.now(timezone.utc).isoformat(),
+            },
+            ConditionExpression="attribute_not_exists(job_id)",
+        )
+    except ClientError as e:
+        if e.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            raise
+        # The row is already there (added by hand with add_job.py, or by an earlier run that
+        # stopped before saving its progress): keep the user's status and don't alert twice.
+        return "scored", None
 
-        match = score_job(job, user.get("profile", ""))
-        if match is None:
-            continue
-
-        table.put_item(Item={
-            "user_id": user["user_id"],
-            "job_id": job["id"],
-            "status": "new",
-            "score": match["score"],
-            "reason": match["reason"],
-            "first_seen": now,
-        })
-
-        if match["score"] >= threshold:
-            alerts.append({**job, "score": match["score"], "reason": match["reason"]})
-
-    print(f"{user['user_id'][:8]}: skipped {skipped} of {len(jobs)} by title (SKIP_TITLE_WORDS)")
-    return alerts
+    if match["score"] >= int(user.get("alert", 75)):
+        return "scored", {**job, "score": match["score"], "reason": match["reason"]}
+    return "scored", None
 
 
 def send_alerts(alerts, email):
@@ -448,25 +496,94 @@ def send_alerts(alerts, email):
         Source=source_email,
     )
 
-def lambda_handler(event, context):
-    company_name = os.environ.get("COMPANY_NAME", "DeutscheTelekomITSolutions")
-    users = get_users()
-    jobs = fetch_nofluffjobs() + fetch_profession(all_searches(users)) + fetch_randstad() + fetch_smartrecruiters(company_name)
-    new_jobs = save_jobs(jobs)
-    print(f"found {len(jobs)}, new {len(new_jobs)}")
-    enriched = enrich(new_jobs)
+def process_job(job, users, alerts, tally):
+    """Enrich one job and score it for every user not yet scored on it, then save the progress.
+
+    A job that fails is retried in the next run (if it is still in a feed) until MAX_ATTEMPTS.
+    """
+    table = jobs_table()
+    attempts = int(job.get("attempts") or 0) + 1
+    final = attempts >= MAX_ATTEMPTS
+    # Counted before the work, so a job that kills the run still runs out of attempts.
+    table.update_item(Key={"id": job["id"]}, UpdateExpression="SET attempts = :a",
+                      ExpressionAttributeValues={":a": attempts})
+
+    done = set(job.get("scored_for") or [])
+    enriched = enrich_job(job, final)
+    if enriched is not None:
+        for user in users:
+            uid = user["user_id"]
+            if uid in done:
+                continue
+            try:
+                result, alert = score_for_user(user, enriched, final)
+            except Exception:
+                print("SCORING FAILED:", uid[:8], job["id"], traceback.format_exc())
+                continue
+            tally[uid][result] = tally[uid].get(result, 0) + 1
+            if result != "retry":
+                done.add(uid)
+            if alert:
+                alerts[uid].append(alert)
+
+    finished = all(u["user_id"] in done for u in users)
+    if final and not finished:
+        print("GAVE UP after", MAX_ATTEMPTS, "runs:", job["id"],
+              "not scored for", [u["user_id"][:8] for u in users if u["user_id"] not in done])
+    table.update_item(
+        Key={"id": job["id"]},
+        UpdateExpression="SET pipeline = :p, scored_for = :s",
+        ExpressionAttributeValues={":p": PIPELINE_DONE if finished or final else PIPELINE_PENDING,
+                                   ":s": sorted(done)},
+    )
+
+
+def valid_users(users):
+    """Users with a user_id. One bad users row used to stop the run for everyone after it (F-05)."""
+    ok = []
     for user in users:
-        alerts = score_for_user(user, enriched)
-        send_alerts(alerts, user["email"])
-    return {"found": len(jobs), "new": len(new_jobs)}
+        if not user.get("user_id"):
+            print("USER SKIPPED: users row without user_id")
+            continue
+        ok.append(user)
+    return ok
+
+
+def run(context=None):
+    company_name = os.environ.get("COMPANY_NAME", "DeutscheTelekomITSolutions")
+    users = valid_users(get_users())
+    jobs = fetch_nofluffjobs() + fetch_profession(all_searches(users)) + fetch_randstad() + fetch_smartrecruiters(company_name)
+    new_jobs, retry_jobs = save_jobs(jobs)
+    print(f"found {len(jobs)}, new {len(new_jobs)}, retry {len(retry_jobs)}")
+
+    todo = retry_jobs + new_jobs
+    alerts = {u["user_id"]: [] for u in users}
+    tally = {u["user_id"]: {} for u in users}
+    for i, job in enumerate(todo, 1):
+        print(f"{i}/{len(todo)} {job.get('title', '')[:40]}")
+        try:
+            process_job(job, users, alerts, tally)
+        except Exception:
+            print("JOB FAILED, retried next run:", job.get("id"), traceback.format_exc())
+
+    for user in users:
+        uid = user["user_id"]
+        print(f"{uid[:8]}: {tally[uid]} (skipped = SKIP_TITLE_WORDS)")
+        if not alerts[uid]:
+            continue
+        if not user.get("email"):
+            print(f"{uid[:8]}: {len(alerts[uid])} alert(s) not sent, users row has no email")
+            continue
+        try:
+            send_alerts(alerts[uid], user["email"])
+        except Exception:
+            print(f"ALERT FAILED for {uid[:8]}:", traceback.format_exc())
+    return {"found": len(jobs), "new": len(new_jobs), "retried": len(retry_jobs)}
+
+
+def lambda_handler(event, context):
+    return run(context)
 
 
 if __name__ == "__main__":
-    company_name = os.environ.get("COMPANY_NAME", "DeutscheTelekomITSolutions")
-    users = get_users()
-    jobs = fetch_nofluffjobs() + fetch_profession(all_searches(users)) + fetch_randstad() + fetch_smartrecruiters(company_name)
-    new_jobs = save_jobs(jobs)
-    enriched = enrich(new_jobs)
-    for user in users:
-        alerts = score_for_user(user, enriched)
-        send_alerts(alerts, user["email"])
+    print(run())

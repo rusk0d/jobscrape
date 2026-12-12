@@ -152,6 +152,9 @@ add_job.py
 - source: Where the job came from (Profession, No Fluff Jobs, etc.)
 - description: Array of description lines
 - posted_at, first_seen, last_seen: Timestamps
+- pipeline: "saved" until every user is scored on the job, then "scored" (missing on older items = finished)
+- attempts: Lambda runs that worked on the job; it is finished after 3 either way
+- scored_for: user_ids already scored, so a retried job never alerts a user twice
 ```
 
 ### user_jobs table
