@@ -193,18 +193,66 @@ add_job.py
 
 ## Development
 
-Run the tests (pure code, no AWS or network needed) inside the virtualenv:
+Run the unit tests (pure code, no AWS or network needed) inside the virtualenv:
 
 ```bash
 python -m unittest discover tests
 ```
 
 They cover the title filter, the model reply parser, the scoring request, the source parsers on
-malformed input and the dashboard's helpers and request checks. Anything that reads or writes
-DynamoDB is checked against real tables (see CLAUDE.md), not in these tests.
+malformed input and the dashboard's helpers and request checks.
 
-GitHub Actions runs them on every pull request and every push to `main`, on Python 3.12 (the
-dashboard host) and 3.14 (the Lambda runtime): `.github/workflows/tests.yml`.
+### Integration tests
+
+`tests/test_integration_dynamodb.py` runs the scraper pipeline and the dashboard against a real
+DynamoDB engine: retries, conditional writes, pagination and status changes. It is skipped unless
+`DYNAMODB_TEST_ENDPOINT` points at a local DynamoDB, and refuses any other endpoint, so it can't
+touch real tables. Each test creates and deletes its own tables. The job boards, the model and the
+alert email are replaced by plain functions; every DynamoDB call goes to the engine.
+
+```bash
+docker run -d -p 8000:8000 amazon/dynamodb-local
+DYNAMODB_TEST_ENDPOINT=http://localhost:8000 python -m unittest -v tests.test_integration_dynamodb
+```
+
+LocalStack works too. Its free community image is archived; the current image needs a (free)
+account token.
+
+### Code checks
+
+```bash
+pip install -r requirements-dev.txt
+ruff check .
+mypy
+```
+
+Settings are in `pyproject.toml`. `pre-commit install` adds ruff as a local git hook (optional).
+
+### CI
+
+`.github/workflows/tests.yml` runs on every pull request and every push to `main`:
+- unit tests on Python 3.12 (the dashboard host) and 3.14 (the Lambda runtime);
+- ruff and mypy;
+- the integration tests against DynamoDB Local.
+
+### Automatic Lambda deploys
+
+`.github/workflows/deploy-lambda.yml` builds the Lambda zip (`scrap.py` plus
+`requirements-lambda.txt`), runs the unit tests and uploads it after every merge to `main` that
+changes `scrap.py`, or by hand from the Actions tab. It does nothing until the repository variable
+`AWS_DEPLOY_ROLE_ARN` is set. GitHub signs in through OIDC, so no AWS keys are stored in GitHub.
+
+One-time setup in AWS:
+1. IAM → Identity providers: add `token.actions.githubusercontent.com` (OpenID Connect, audience
+   `sts.amazonaws.com`).
+2. IAM → Roles: a role trusted by that provider, limited to this repository's `production`
+   environment (`sub` = `repo:<owner>/jobscrape:environment:production`), allowed only
+   `lambda:UpdateFunctionCode` and `lambda:GetFunctionConfiguration` on the jobscrape function.
+3. GitHub → Settings → Secrets and variables → Actions → Variables: `AWS_DEPLOY_ROLE_ARN` = the
+   role's ARN. Optional: `AWS_REGION` (default `eu-central-1`), `LAMBDA_FUNCTION_NAME` (default
+   `jobscrape`).
+
+The dashboard is still deployed by hand: that needs sudo on its host.
 
 This is a personal tool for job matching. The codebase is available for reference, learning, or adaptation to other job markets.
 
